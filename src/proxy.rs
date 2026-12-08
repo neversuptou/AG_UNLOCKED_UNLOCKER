@@ -1,0 +1,2343 @@
+﻿use std::fs;
+use std::io::{self, ErrorKind, Read, Write};
+use std::net::{Ipv4Addr, TcpListener, TcpStream, ToSocketAddrs};
+use std::path::PathBuf;
+use std::sync::{Arc, OnceLock};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use rustls::{ClientConfig, ClientConnection};
+
+use crate::routes;
+use crate::upstream;
+use crate::utils::no_window;
+
+// The fallback route: unblock the traffic instead of the name.
+//
+// The DNS layer can only help with a name some provider still substitutes, and
+// it cannot help with how slow that provider's proxy is. `cloudcode-pa` is
+// substituted by nobody (S9), and `daily-cloudcode-pa` only by geohide, which
+// has been measured taking 1.4-14.8 s over a TLS handshake xbox does in 249 ms
+// (P6). So this is a second route, working at the traffic level rather than at
+// the name.
+//
+// It is a loopback CONNECT proxy and nothing else. A gate host goes through the
+// authenticated relay in the private `relay` module - a CONNECT tunnel whose TLS
+// stays end to end with Google, so no certificate of ours is anywhere near it.
+// Everything else, *including* every other `*.googleapis.com`, is a raw byte
+// tunnel: sign-in, token refresh and every other program on the machine keep
+// exactly the TLS they had before this tool existed.
+//
+// It used to terminate the client's TLS with a CA generated on this machine and
+// carry blocked names in under an SNI the unblock proxies accept - they are
+// SNI-whitelisted forwarders (N13), but Google's frontend routes
+// `*.googleapis.com` on the HTTP **Host** header, so a carrier SNI reaches the
+// right backend. That whole route is gone: the relay reaches the same backends
+// with no CA at all, and intercepting the rest black-screened the Desktop app
+// with `BadCertificate`. The CA helpers below survive for one purpose - removing
+// a certificate an older version installed. Measurements: kb/dns.md.
+
+/// Loopback only. The port is stable because the proxy variable is a static
+/// string in the user's environment - an ephemeral port would need rewriting on
+/// every relay start, and would be wrong for any process that read it earlier.
+pub const LISTEN_IP: &str = "127.0.0.1";
+/// The port the proxy starts on, and keeps for as long as it can have it.
+pub const DEFAULT_PORT: u16 = 53129;
+/// Dedicated loopback port for PAID application routing so FREE and PAID traffic stay isolated.
+pub const DEFAULT_PAID_PORT: u16 = 53130;
+/// Where it moves when it cannot (P26). 53129 is inside Windows' dynamic range
+/// (49152-65535), which is where Hyper-V, WSL 2 and Docker reserve ports and
+/// where every outgoing connection borrows one; these sit below it, where
+/// neither happens on a default Windows.
+const FALLBACK_PORTS: [u16; 6] = [43129, 44129, 45129, 46129, 47129, 48129];
+const PAID_FALLBACK_PORTS: [u16; 6] = [43130, 44130, 45130, 46130, 47130, 48130];
+
+/// The port this process bound, 0 until it has (the relay's own answer).
+static PORT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
+static PAID_PORT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
+
+/// The file the relay records a moved port in, beside `settings.json` - the one
+/// place the window (another process, as the same user) and the relay agree on.
+/// Absent while the proxy is on `DEFAULT_PORT`.
+fn port_file() -> PathBuf {
+    crate::dns_forwarder::log_dir().join("proxy_port")
+}
+
+fn paid_port_file() -> PathBuf {
+    crate::dns_forwarder::log_dir().join("paid_proxy_port")
+}
+
+fn valid_slot_port(port: u16, default: u16, fallbacks: &[u16]) -> bool {
+    port == default || fallbacks.contains(&port)
+}
+
+pub(crate) fn is_paid_port(port: u16) -> bool {
+    valid_slot_port(port, DEFAULT_PAID_PORT, &PAID_FALLBACK_PORTS)
+}
+
+fn read_port_slot(
+    atomic: &std::sync::atomic::AtomicU16,
+    file: &PathBuf,
+    default: u16,
+    fallbacks: &[u16],
+) -> u16 {
+    match atomic.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => fs::read_to_string(file)
+            .ok()
+            .and_then(|s| s.trim().parse::<u16>().ok())
+            .filter(|p| valid_slot_port(*p, default, fallbacks))
+            .unwrap_or(default),
+        p => p,
+    }
+}
+
+fn adopt_port_slot(
+    atomic: &std::sync::atomic::AtomicU16,
+    file: &PathBuf,
+    default: u16,
+    port: u16,
+) {
+    atomic.store(port, std::sync::atomic::Ordering::Relaxed);
+    // Never from a test: the file is the real user's, and the relay reads it.
+    if cfg!(test) {
+        return;
+    }
+    if port == default {
+        fs::remove_file(file).ok();
+    } else {
+        if let Some(dir) = file.parent() {
+            fs::create_dir_all(dir).ok();
+        }
+        fs::write(file, port.to_string()).ok();
+    }
+}
+
+/// The port the local proxy listens on: the one this process bound, else the
+/// one the relay recorded, else the default. Everything that names the proxy -
+/// the variable, the door's hop, the egress probe - asks this.
+pub fn port() -> u16 {
+    read_port_slot(&PORT, &port_file(), DEFAULT_PORT, &FALLBACK_PORTS)
+}
+
+/// The port the dedicated PAID proxy listens on.
+pub fn paid_port() -> u16 {
+    read_port_slot(&PAID_PORT, &paid_port_file(), DEFAULT_PAID_PORT, &PAID_FALLBACK_PORTS)
+}
+
+/// Takes `port` as this machine's, in this process and on disk.
+fn adopt(port: u16) {
+    adopt_port_slot(&PORT, &port_file(), DEFAULT_PORT, port);
+}
+
+fn adopt_paid(port: u16) {
+    adopt_port_slot(&PAID_PORT, &paid_port_file(), DEFAULT_PAID_PORT, port);
+}
+
+pub fn paid_proxy_url() -> String {
+    url_at(paid_port())
+}
+
+pub fn all_our_urls() -> Vec<String> {
+    let mut urls = Vec::with_capacity(16);
+    for p in std::iter::once(port())
+        .chain(std::iter::once(DEFAULT_PORT))
+        .chain(FALLBACK_PORTS.iter().copied())
+        .chain(std::iter::once(paid_port()))
+        .chain(std::iter::once(DEFAULT_PAID_PORT))
+        .chain(PAID_FALLBACK_PORTS.iter().copied())
+    {
+        let u = url_at(p);
+        if !urls.contains(&u) {
+            urls.push(u);
+        }
+    }
+    urls
+}
+
+pub fn all_paid_urls() -> Vec<String> {
+    let mut urls = Vec::with_capacity(8);
+    for p in std::iter::once(paid_port())
+        .chain(std::iter::once(DEFAULT_PAID_PORT))
+        .chain(PAID_FALLBACK_PORTS.iter().copied())
+    {
+        let u = url_at(p);
+        if !urls.contains(&u) {
+            urls.push(u);
+        }
+    }
+    urls
+}
+
+/// Common name of the certificate authority older versions generated on this
+/// machine. Nothing creates one any more; the name is kept so the three helpers
+/// below can find and remove one that is still installed.
+const CA_NAME: &str = "AG Unlocker local CA";
+
+// The fast relay route's whole method - host, CONNECT-with-credential logic and
+// the credential itself - lives in the gitignored `src/relay.rs`, compiled in
+// only under `cfg(relay)` (set by build.rs when that file and `.relay_key` are
+// both present). A build from the public source has neither, compiles the stub
+// below, and runs the DNS route. `relay_available()` is the only symbol the rest
+// of the crate needs; everything else stays private to that module.
+#[cfg(relay)]
+#[path = "relay.rs"]
+mod relay;
+// `relay_available` is used inside this module (`relay::relay_available()`); it is
+// no longer re-exported because 2.11.0_1 stopped turning the carrier on from
+// `main` by default (kb/rivals.md). `#[allow(unused_imports)]` keeps the stub
+// build (cfg(not(relay))) honest without a second cfg arm.
+#[cfg(relay)]
+pub use relay::{note_answer as note_relay_answer, probe_relay, relay_is_benched};
+
+#[cfg(not(relay))]
+pub fn relay_available() -> bool {
+    false
+}
+
+/// No relay route to check in a build that has no relay module.
+#[cfg(not(relay))]
+pub fn probe_relay() {}
+
+#[cfg(not(relay))]
+pub fn relay_is_benched() -> bool {
+    false
+}
+
+/// No relay route to credit in a build that has no relay module.
+#[cfg(not(relay))]
+pub fn note_relay_answer() {}
+
+// The built-in exits - third-party CONNECT proxies that already egress in a
+// permitted region - live in the gitignored `src/exits.rs` with their address
+// list in `.exits`, compiled in only under `cfg(exits)`. Same arrangement as the
+// relay, for a different reason: the method here is not secret (it is the plain
+// CONNECT `upstream.rs` already speaks in public source), the addresses are, and
+// only because naming somebody else's free proxy in a public repository is how it
+// stops being one.
+#[cfg(exits)]
+#[path = "exits.rs"]
+mod exits;
+#[cfg(exits)]
+pub use exits::probe_health as probe_exits;
+
+/// No built-in exits to check in a build that has no exits module.
+#[cfg(not(exits))]
+pub fn probe_exits() {}
+
+/// The built-in exits' addresses, for the window to show (owner, 2.31.0). Empty
+/// in a build without them.
+#[cfg(exits)]
+pub fn exit_addresses() -> Vec<String> {
+    exits::addresses()
+}
+
+#[cfg(not(exits))]
+pub fn exit_addresses() -> Vec<String> {
+    Vec::new()
+}
+
+// The byte pump's timings, the upstream handshake and `would_block` below are
+// the primitives the private relay module is built on, and its only users. A
+// public build has no such module, so each is marked dead-code-allowed under
+// `cfg(not(relay))` - a clone should compile without a wall of warnings, and
+// silencing them one by one is honest about *why* they look unused.
+
+/// How long the byte pump sleeps when both directions are idle. It starts at the
+/// minimum and doubles to the maximum, so an active connection never sleeps and
+/// an idle one costs a wakeup every 50 ms.
+#[cfg_attr(not(relay), allow(dead_code))]
+pub(crate) const PUMP_MIN_SLEEP: Duration = Duration::from_millis(1);
+#[cfg_attr(not(relay), allow(dead_code))]
+pub(crate) const PUMP_MAX_SLEEP: Duration = Duration::from_millis(50);
+/// How long a freshly accepted socket may stay silent before it is dropped.
+/// Long, because a pooling client legitimately opens sockets before it has
+/// anything to send; bounded, so an abandoned one does not hold a thread.
+const REQUEST_IDLE: Duration = Duration::from_secs(120);
+
+/// Proxy status lines, kept as named constants rather than written inline.
+///
+/// The CRLF pairs in them are load-bearing and easy to lose: a tool that
+/// normalises line endings turns the escape into a bare newline, rustc accepts
+/// that without a word, and the result is a response no HTTP client will parse.
+/// `status_lines_are_crlf_terminated` is what stops that reaching a release.
+pub const RESP_ESTABLISHED: &[u8] = b"HTTP/1.1 200 Connection Established\r\n\r\n";
+const RESP_BAD_GATEWAY: &[u8] = b"HTTP/1.1 502 Bad Gateway\r\n\r\n";
+const RESP_NOT_ALLOWED: &[u8] = b"HTTP/1.1 405 Method Not Allowed\r\n\r\n";
+
+// Cleanup only, from here to `untrust_ca`. Up to 2.9.1_27 the fallback route
+// terminated TLS and needed a per-machine CA; the relay route replaced it and
+// needs none, so nothing here creates or signs anything. What is left finds the
+// old certificate and takes it out, because a machine that ran an earlier build
+// still has a root certificate in its user store and both undo paths (menu 4 and
+// menu 5) have to remove it. Delete these only once no installed build can still
+// have one.
+
+/// Where an older build kept its CA. Beside the relay's log rather than beside
+/// its exe: the relay runs unelevated and cannot write into the directory an
+/// administrator installed it into (the same reason the log is there).
+pub fn ca_dir() -> PathBuf {
+    PathBuf::from(std::env::var("LOCALAPPDATA").unwrap_or_default()).join("AGUnlocker")
+}
+
+pub fn ca_cert_path() -> PathBuf {
+    ca_dir().join("ca.pem")
+}
+
+fn ca_key_path() -> PathBuf {
+    ca_dir().join("ca.key")
+}
+
+/// The proxy URL that goes into the environment of the processes being routed.
+pub fn proxy_url() -> String {
+    url_at(port())
+}
+
+/// The URL naming the proxy on `port`.
+pub fn url_at(port: u16) -> String {
+    format!("http://{}:{}", LISTEN_IP, port)
+}
+
+/// Waits up to `budget` for **our** proxy to answer, and says on which port -
+/// the one a variable written after this has to name (I53).
+///
+/// The port is read again on every try: the relay can move it while this waits
+/// (P26), and a URL built from the port read before the wait named the one it
+/// had just left - a dead port in `AG_LS_PROXY` that the watchdog, asking about
+/// the new one, would never take back off. "Ours": in the relay, the listener
+/// this process bound; elsewhere on Windows, a listener owned by the relay's exe,
+/// because somebody else's program on the default port answers too and naming it
+/// would route Antigravity into it. Linux has no table to ask, and there the
+/// proxy never moves.
+pub fn wait_for_our_listener(budget: Duration) -> Option<u16> {
+    wait_for_listener_slot(budget, port, || {
+        bound().then(|| PORT.load(std::sync::atomic::Ordering::Relaxed))
+    })
+}
+
+pub fn wait_for_our_paid_listener(budget: Duration) -> Option<u16> {
+    wait_for_listener_slot(budget, paid_port, || {
+        paid_bound().then(|| PAID_PORT.load(std::sync::atomic::Ordering::Relaxed))
+    })
+}
+
+fn wait_for_listener_slot(
+    budget: Duration,
+    read_port: fn() -> u16,
+    bound_port: impl Fn() -> Option<u16>,
+) -> Option<u16> {
+    let deadline = Instant::now() + budget;
+    loop {
+        let p = read_port();
+        if ours_answers_at(bound_port(), p) {
+            return Some(p);
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        thread::sleep(POLL_FOR_LISTENER);
+    }
+}
+
+fn ours_answers_at(bound_port: Option<u16>, port: u16) -> bool {
+    if let Some(local) = bound_port {
+        return local == port;
+    }
+    if !answers_at(addr_at(port)) {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        let relay = crate::background::installed_exe();
+        let mine = std::env::current_exe().ok();
+        let names: Vec<String> = [Some(relay), mine]
+            .into_iter()
+            .flatten()
+            .filter_map(|p| {
+                p.file_name()
+                    .map(|n| n.to_string_lossy().to_ascii_lowercase())
+            })
+            .collect();
+        // A name that cannot be read is given the benefit of the doubt: the
+        // relay writes the variable itself anyway, and a refusal here would
+        // only keep the window from doing it too.
+        return crate::portcheck::listener_image(addr_at(port))
+            .is_none_or(|n| names.contains(&n.to_ascii_lowercase()));
+    }
+    #[cfg(not(windows))]
+    true
+}
+
+/// The address the listener holds, as a `SocketAddr`. The IP is a literal in
+/// this file, so it cannot fail.
+pub(crate) fn listen_addr() -> std::net::SocketAddr {
+    addr_at(port())
+}
+
+fn addr_at(port: u16) -> std::net::SocketAddr {
+    std::net::SocketAddr::from((LISTEN_IP.parse::<Ipv4Addr>().unwrap(), port))
+}
+
+/// Whether something accepts connections on the proxy's address right now.
+///
+/// This is the one precondition for `HTTPS_PROXY` naming this port. The variable
+/// is user-wide, so a value pointing at a socket nobody holds does not merely
+/// leave Antigravity unrouted - it takes every proxy-aware program on the machine
+/// with it, the language server's own OAuth call included (G31). Nothing may set
+/// that variable without asking this first.
+pub fn listener_answers() -> bool {
+    answers_at(listen_addr())
+}
+
+/// The check above, with the address given: the product asks about its own port,
+/// and a test needs one nothing else on the machine can be holding. Waiting for
+/// the listener to come up is `wait_for_our_listener`, which re-reads the port.
+///
+/// A refused connection means no listener and must read as `false`. Spelled out
+/// because the version this replaces answered `true` on its own parse failure, so
+/// a mistake there would have hidden a dead proxy rather than reported one.
+fn answers_at(addr: std::net::SocketAddr) -> bool {
+    TcpStream::connect_timeout(&addr, Duration::from_secs(1)).is_ok()
+}
+
+#[cfg(test)]
+fn wait_at(addr: std::net::SocketAddr, budget: Duration) -> bool {
+    let deadline = Instant::now() + budget;
+    loop {
+        if answers_at(addr) {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        thread::sleep(POLL_FOR_LISTENER);
+    }
+}
+
+const POLL_FOR_LISTENER: Duration = Duration::from_millis(250);
+
+/// Takes the CA back out of the trust store and deletes its key.
+///
+/// Deliberately best-effort and idempotent: revert must not stop half way and
+/// leave a root certificate behind, so every step runs even if an earlier one
+/// found nothing to do.
+pub fn untrust_ca() {
+    let mut cmd = std::process::Command::new("certutil");
+    cmd.args(["-user", "-delstore", "Root", CA_NAME]);
+    no_window(&mut cmd).output().ok();
+    fs::remove_file(ca_cert_path()).ok();
+    fs::remove_file(ca_key_path()).ok();
+}
+
+// There used to be a `ca_is_trusted()` here, to decide whether `untrust_ca` had
+// anything to do. It was the gate on the revert, and the gate is what let a
+// machine come out of a revert with its proxy variables still set. `untrust_ca`
+// is idempotent and costs one `certutil` call, so asking first bought nothing
+// and could only ever skip work that needed doing.
+
+/// The same client configuration, for the resolver's handshake probe.
+///
+/// Shared deliberately: the probe has to negotiate what the real connection will
+/// negotiate, or it measures something the client never does.
+pub fn probe_config() -> Arc<ClientConfig> {
+    upstream_config()
+}
+
+fn upstream_config() -> Arc<ClientConfig> {
+    static CFG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
+    CFG.get_or_init(|| {
+        let roots = rustls::RootCertStore {
+            roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+        };
+        let mut cfg = ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+        Arc::new(cfg)
+    })
+    .clone()
+}
+
+/// What to put in a `CONNECT` to the proxy at `proxy_host` for `host`.
+///
+/// The name, except for a gate host through a proxy on this machine or the
+/// local network while the loopback door is up: that proxy would resolve the
+/// name through the system resolver, get our own loopback address, and dial
+/// back into us (a loop with no end). It gets genuine Google's address instead
+/// (`resolvers::genuine_a`), or the name when none is known.
+pub fn connect_target(proxy_host: &str, host: &str) -> String {
+    if !is_gate_host(host) || !crate::loopback::active() || !is_local_host(proxy_host) {
+        return host.to_string();
+    }
+    crate::resolvers::genuine_a(host)
+        .first()
+        .map_or_else(|| host.to_string(), |ip| ip.to_string())
+}
+
+/// A host on this machine or on a private network - where a proxy resolves
+/// names the way this machine does.
+fn is_local_host(host: &str) -> bool {
+    let h = host.trim_start_matches('[').trim_end_matches(']');
+    if h.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    match h.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(v4)) => {
+            v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_unspecified()
+        }
+        Ok(std::net::IpAddr::V6(v6)) => v6.is_loopback() || v6.is_unspecified(),
+        // A name: a machine on the LAN by its hostname resolves like we do, and
+        // a public proxy by name resolves remotely. Only the first loops, and a
+        // bare single-label name is the shape it comes in.
+        Err(_) => !h.contains('.'),
+    }
+}
+
+/// The region-gated endpoints - the only names that ever need a route other
+/// than a plain direct tunnel: the two CloudCode hosts, and `aicode`, which
+/// carries the voice session (`[voice-rap]` in the client log, one lookup of it
+/// per `voice_session_start`, measured 2026-11-06; revises D6). Everything else reaches genuine
+/// Google unaided, so it is never sent through anybody's proxy.
+///
+/// Lives here rather than in the private relay module because it is policy, not
+/// method: every route has to agree on which hosts it applies to, and a second
+/// copy of a list like this drifts.
+pub fn is_gate_host(host: &str) -> bool {
+    let h = host.trim_end_matches('.').to_ascii_lowercase();
+    h == "cloudcode-pa.googleapis.com"
+        || h == "daily-cloudcode-pa.googleapis.com"
+        || h == "aicode.googleapis.com"
+}
+
+/// Browser / desktop Gemini & AI Studio hosts routed through FREE routes when
+/// connected via the local proxy, excluding OAuth (`accounts.google.com`) and
+/// general Google APIs (`www.googleapis.com`).
+pub fn is_gemini_web_host(host: &str) -> bool {
+    let h = host.trim_end_matches('.').to_ascii_lowercase();
+    matches!(
+        h.as_str(),
+        "gemini.google.com"
+            | "gemini.google"
+            | "gemini.gstatic.com"
+            | "bard.google.com"
+            | "generativeai.google"
+            | "aistudio.google.com"
+            | "ai.studio"
+            | "ai.google.dev"
+            | "makersuite.google.com"
+            | "waa-pa.clients6.google.com"
+            | "aisandbox-pa.googleapis.com"
+            | "generativelanguage.googleapis.com"
+            | "notebooklm.google.com"
+            | "notebooklm.google"
+            | "jules.google.com"
+            | "jules.google"
+            | "deepmind.com"
+            | "deepmind.google"
+            | "aiplatform.googleapis.com"
+            | "s-aiplatform.googleapis.com"
+    ) || (h.starts_with("alkali") && h.ends_with(".clients6.google.com"))
+}
+
+/// Auxiliary Google auth/account hosts needed by Gemini Desktop so session
+/// checks leave through the same non-RU exit as `gemini.google.com` instead of
+/// leaking RU location via direct tunnel (causing region error 1060).
+pub fn is_gemini_auth_host(host: &str) -> bool {
+    let h = host.trim_end_matches('.').to_ascii_lowercase();
+    matches!(
+        h.as_str(),
+        "accounts.google.com"
+            | "ogs.google.com"
+            | "play.google.com"
+            | "apis.google.com"
+            | "people-pa.clients6.google.com"
+            | "peoplestack-pa.clients6.google.com"
+    )
+}
+
+/// All hosts that should be routed through the FREE gate-route table instead of
+/// a plain direct ISP tunnel.
+pub fn is_free_routed_host(host: &str) -> bool {
+    is_gate_host(host) || is_gemini_web_host(host)
+}
+
+fn is_antigravity_support_host(host: &str) -> bool {
+    [
+        "accounts.google.com",
+        "oauth2.googleapis.com",
+        "www.googleapis.com",
+        "www.gstatic.com",
+        "storage.googleapis.com",
+        "lh3.googleusercontent.com",
+        "play.googleapis.com",
+    ]
+    .iter()
+    .any(|name| host.eq_ignore_ascii_case(name))
+}
+
+fn free_gemini_active() -> bool {
+    crate::dns_forwarder::log_dir()
+        .join("free-gemini-enabled")
+        .is_file()
+}
+
+fn is_google_domain(host: &str) -> bool {
+    let h = host.trim_end_matches('.').to_ascii_lowercase();
+    matches!(
+        h.as_str(),
+        "google.com"
+            | "googleapis.com"
+            | "gstatic.com"
+            | "googleusercontent.com"
+            | "withgoogle.com"
+            | "ai.studio"
+            | "ai.google.dev"
+            | "generativeai.google"
+            | "deepmind.com"
+    ) || h.ends_with(".google.com")
+        || h.ends_with(".googleapis.com")
+        || h.ends_with(".gstatic.com")
+        || h.ends_with(".googleusercontent.com")
+        || h.ends_with(".withgoogle.com")
+        || h.ends_with(".google")
+}
+
+fn is_gemini_proxy_host(host: &str) -> bool {
+    is_gemini_web_host(host) || (is_gemini_auth_host(host) && free_gemini_active())
+}
+
+#[cfg(windows)]
+fn is_gemini_desktop_client(client: &TcpStream) -> bool {
+    crate::portcheck::client_image(client).is_some_and(|img| {
+        img.file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("Gemini.exe"))
+    })
+}
+
+#[cfg(not(windows))]
+fn is_gemini_desktop_client(_client: &TcpStream) -> bool {
+    false
+}
+
+#[cfg(windows)]
+fn is_antigravity_group_client(client: &TcpStream) -> bool {
+    crate::portcheck::client_image(client).is_some_and(|image| {
+        if is_desktop_proxy_client(&image) {
+            return true;
+        }
+        let name = image
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        name == "agy.exe"
+            || (name.starts_with("language_server")
+                && name.ends_with(".exe")
+                && image.components().any(|part| {
+                    part.as_os_str()
+                        .to_str()
+                        .is_some_and(|part| part.eq_ignore_ascii_case("antigravity"))
+                }))
+    })
+}
+
+#[cfg(not(windows))]
+fn is_antigravity_group_client(_client: &TcpStream) -> bool {
+    false
+}
+
+/// Sends a gate host through the user's own proxy, when they gave us one and it
+/// is currently working. `Err` hands the client back untouched for the next
+/// route to try - nothing has been said to it yet.
+///
+/// Health is judged by the warm loop's probe, not by what happens here, with one
+/// exception: a proxy that will not even accept the `CONNECT` is unambiguously
+/// down and says so immediately. Everything subtler - accepting tunnels and
+/// cutting them at the handshake, which is exactly how the relay failed - is left
+/// to the probe, because "bytes moved" is not the same question as "it worked"
+/// and reading it that way once already let an outage run.
+fn try_own_proxy(mut client: TcpStream, host: &str, port: u16) -> Result<(), TcpStream> {
+    if port != 443
+        || (!is_free_routed_host(host)
+            && !is_gemini_proxy_host(host)
+            && !(free_gemini_active() && is_google_domain(host) && is_gemini_desktop_client(&client)))
+        || !upstream::available()
+    {
+        return Err(client);
+    }
+    let Some(up) = upstream::configured() else {
+        return Err(client);
+    };
+    let upstream_sock = match upstream::open(&up, host, port, upstream::LIVE_OPEN_BUDGET) {
+        Ok(sock) => sock,
+        Err(why) => {
+            // The route's name, never its address: this log goes into the report
+            // users paste into a public chat, and the address carries their login
+            // and their server. The window shows which proxy it is.
+            crate::dns_forwarder::log_proxy(&format!("свой прокси: {}", why));
+            upstream::OWN.health.note(false);
+            return Err(client);
+        }
+    };
+    // Committed: from here the client is talking to Google through their proxy.
+    if client.write_all(RESP_ESTABLISHED).is_err() {
+        return Ok(());
+    }
+    routes::note_used(routes::Kind::Own);
+    crate::dns_forwarder::log_proxy(&format!("свой прокси -> {}", host));
+    splice(client, upstream_sock);
+    Ok(())
+}
+
+/// Longest the direct route may spend connecting to a gate host before the next
+/// route deserves the client. Spread across every address the name resolves to,
+/// so a black-holing first address does not spend it all (G7).
+const DIRECT_OPEN_BUDGET: Duration = Duration::from_secs(4);
+/// The same for a host that has no other route: long enough for a slow edge,
+/// short enough that an abandoned socket does not hold a thread for Windows'
+/// own 21 s per address.
+const TUNNEL_OPEN_BUDGET: Duration = Duration::from_secs(10);
+
+/// The direct route for a gate host: a plain tunnel to the address the relay's
+/// own pool substituted for the name, pinned to the ISP link while a VPN holds
+/// the default route (N25).
+///
+/// Not through the system resolver any more: with the loopback listener up
+/// (`loopback`) the system resolver answers a gate host with *our own* address,
+/// and a direct route that asked it would dial itself. The pool is in this
+/// process and knows the substituted address anyway - it is the answer it has
+/// been handing out all along.
+///
+/// A route like the others, not the floor under them: it fails *before* the
+/// `200` when nothing answers inside its budget, and hands the client back for
+/// the next route (I35). The old shape connected with the OS default timeout
+/// and answered 502, which cost a client 21 s per dead address and then nothing.
+fn try_direct(mut client: TcpStream, host: &str, port: u16) -> Result<(), TcpStream> {
+    let upstream = match connect_gate_direct(host, port, DIRECT_OPEN_BUDGET) {
+        Ok(sock) => sock,
+        Err(why) => {
+            crate::dns_forwarder::log_proxy(&format!("напрямую {}: {}", host, why));
+            return Err(client);
+        }
+    };
+    if client.write_all(RESP_ESTABLISHED).is_err() {
+        return Ok(());
+    }
+    routes::note_used(routes::Kind::Direct);
+    splice(client, upstream);
+    Ok(())
+}
+
+/// The substituted address of a gate host, from the provider pool, and the
+/// interface to reach it through.
+///
+/// Linux too, although it has no DNS layer: the pool is this process's own
+/// code, not the relay's. It used to take the system resolver there, which on
+/// most machines answers with Google itself - the region gate, from a Russian
+/// address - so once the exits and the relay were benched, "напрямую" was a
+/// route to 400s that the log called «the DNS route».
+fn gate_direct_addrs(host: &str, port: u16) -> Result<(Vec<std::net::SocketAddr>, u32), String> {
+    let if_index = crate::net::pin_interface();
+    let addrs = crate::dns_route::addresses(host);
+    if addrs.is_empty() {
+        return Err("нет проверенных доступных DNS-прокси".into());
+    }
+    let addrs = addrs
+        .into_iter()
+        .map(|a| std::net::SocketAddr::from((a, port)))
+        .collect();
+    Ok((addrs, if_index))
+}
+
+fn connect_gate_direct(host: &str, port: u16, budget: Duration) -> Result<TcpStream, String> {
+    let (addrs, pin) = gate_direct_addrs(host, port)?;
+    connect_addrs(addrs, budget, pin)
+}
+
+/// Connects to `host:port` inside `budget`, walking every address the name
+/// resolves to in system order and giving each a slice rather than the remainder.
+fn connect_bounded(host: &str, port: u16, budget: Duration) -> Result<TcpStream, String> {
+    let addrs: Vec<_> = (host, port)
+        .to_socket_addrs()
+        .map_err(|e| format!("имя не разрешается: {}", e))?
+        .collect();
+    connect_addrs(addrs, budget, 0)
+}
+
+/// Walks `addrs` inside `budget`, a slice each, leaving through `pin` when it is
+/// not 0.
+fn connect_addrs(
+    addrs: Vec<std::net::SocketAddr>,
+    budget: Duration,
+    pin: u32,
+) -> Result<TcpStream, String> {
+    let deadline = Instant::now() + budget;
+    if addrs.is_empty() {
+        return Err("имя не разрешается".to_string());
+    }
+    // A slice per address, at least a second each, so three addresses get a
+    // real attempt inside a four-second budget.
+    let slice = (budget / addrs.len().max(1) as u32).max(Duration::from_secs(1));
+    let mut last = "время вышло".to_string();
+    for addr in addrs {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        match crate::net::connect(addr, slice.min(left), pin) {
+            Ok(sock) => return Ok(sock),
+            Err(e) => last = e.to_string(),
+        }
+    }
+    Err(format!("не подключиться: {}", last))
+}
+
+/// The user's own VPN as a route: genuine Google, through whatever the routing
+/// table says - which, while a tunnel holds the default route, is that tunnel.
+///
+/// This is D13's "the VPN decides" turned into a row of the table instead of a
+/// switch that took the whole bypass down (D25): when the tunnel exits
+/// somewhere the gate does not apply it carries the traffic the way the user
+/// set it up to, and when it does not, the refusal benches this row and the
+/// next connection takes another.
+fn try_vpn(mut client: TcpStream, host: &str, port: u16) -> Result<(), TcpStream> {
+    let addrs: Vec<_> = crate::resolvers::genuine_a(host)
+        .into_iter()
+        .map(|a| std::net::SocketAddr::from((a, port)))
+        .collect();
+    let upstream = match connect_addrs(addrs, DIRECT_OPEN_BUDGET, 0) {
+        Ok(sock) => sock,
+        Err(why) => {
+            crate::dns_forwarder::log_proxy(&format!("через VPN {}: {}", host, why));
+            return Err(client);
+        }
+    };
+    if client.write_all(RESP_ESTABLISHED).is_err() {
+        return Ok(());
+    }
+    routes::note_used(routes::Kind::Vpn);
+    splice(client, upstream);
+    Ok(())
+}
+
+/// What the relay found out about the tunnel's exit: `Some(true)` for a
+/// country the gate lets through, `Some(false)` for one it does not, `None`
+/// before anything was measured. The `Vpn` row is only offered on `Some(true)`:
+/// a tunnel exiting in Russia would hand the first request of every session to
+/// the gate.
+static VPN_EXIT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+pub fn set_vpn_exit(permitted: Option<bool>) {
+    let v = match permitted {
+        None => 0,
+        Some(true) => 1,
+        Some(false) => 2,
+    };
+    VPN_EXIT.store(v, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn vpn_exit() -> Option<bool> {
+    match VPN_EXIT.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => Some(true),
+        2 => Some(false),
+        _ => None,
+    }
+}
+
+fn vpn_usable() -> bool {
+    crate::net::tunnel_up() && vpn_exit() == Some(true)
+}
+
+/// Whether `kind` is worth offering the next gate connection to. The route
+/// table orders; this says who is in the running at all.
+///
+/// A region bench (`routes::is_penalised`) is deliberately **not** asked about
+/// here, for any route. It is an ordering signal - `order_with` puts benched
+/// routes last, soonest-to-expire first - and answering it here as well took
+/// four of the five kinds out of the table altogether, leaving that branch to
+/// run for `Exits` alone. A field report showed what the asymmetry costs: with
+/// every other route benched out of existence, the table fell through to a
+/// relay that carried nothing, while the benched built-in exit - the only one
+/// answering - stayed in only because its arm never asked. Being last is the
+/// punishment; disappearing is not.
+///
+/// What is asked about here is whether the route exists at all on this machine
+/// right now: a proxy the user has not given us, a tunnel that is not up, a
+/// pool with nothing in it, a name the DNS layer is not substituting.
+pub fn route_usable(kind: routes::Kind, host: &str) -> bool {
+    match kind {
+        routes::Kind::Own => upstream::available(),
+        routes::Kind::Group => false,
+        // The window's switch, checked at the one place the route is offered
+        // from. Off means the route is simply not usable, which the table
+        // already knows how to deal with - it is the same answer an exit that
+        // failed its probe gives.
+        routes::Kind::Exits => exits_available(),
+        routes::Kind::Relay => relay_usable(),
+        routes::Kind::Direct => direct_usable(host),
+        routes::Kind::Vpn => vpn_usable(),
+    }
+}
+
+/// The direct tunnel reaches something useful when the relay last answered the
+/// name with a substituted address, or when the client is inside a tunnel and
+/// the tunnel decides (D13) - and in neither case while a region 400 just came
+/// through it. An unanswered name gets the benefit of the doubt, as the rules
+/// do (S37): a needless hop costs one connection, a missing route costs every
+/// request.
+fn direct_usable(host: &str) -> bool {
+    !crate::dns_route::addresses(host).is_empty()
+}
+
+#[cfg(exits)]
+fn exits_available() -> bool {
+    exits::available()
+}
+
+#[cfg(not(exits))]
+fn exits_available() -> bool {
+    false
+}
+
+#[cfg(relay)]
+fn relay_usable() -> bool {
+    relay::relay_available() && !relay::relay_is_benched()
+}
+
+#[cfg(not(relay))]
+fn relay_usable() -> bool {
+    // The stub says false; asked through it so a public build keeps the one
+    // symbol the rest of the crate is written against.
+    relay_available()
+}
+
+/// The host the direct-route probe asks for: the one the IDE actually uses, so
+/// the row measures the path a request takes.
+const DIRECT_PROBE_HOST: &str = "daily-cloudcode-pa.googleapis.com";
+/// Longest the probe's own request may take once connected.
+const DIRECT_PROBE_BUDGET: Duration = Duration::from_secs(15);
+
+/// Times the direct route the way the other routes are timed: connect, TLS to
+/// Google, one small request, an answer. Feeds the `Direct` row of the route
+/// table; run on the warm loop, never with a client's request (I38).
+///
+/// Resolves through the relay's own pool, so it measures the address a client
+/// would be handed - a substituted proxy normally, the tunnel's genuine Google
+/// while the relay stands down for a VPN.
+pub(crate) fn probe_dns_endpoint(host: &str, ip: Ipv4Addr, pin: u32) -> crate::dns_route::Probe {
+    let started = Instant::now();
+    let probe = (|| {
+        let mut sock = crate::net::connect((ip, 443).into(), Duration::from_secs(3), pin)
+            .map_err(|e| e.to_string())?;
+        sock.set_read_timeout(Some(Duration::from_secs(3))).map_err(|e| e.to_string())?;
+        sock.set_write_timeout(Some(Duration::from_secs(3))).map_err(|e| e.to_string())?;
+        let cutoff = sock.try_clone().map_err(|e| e.to_string())?;
+        thread::scope(|scope| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            scope.spawn(move || {
+                if matches!(rx.recv_timeout(Duration::from_secs(6)), Err(std::sync::mpsc::RecvTimeoutError::Timeout)) {
+                    let _ = cutoff.shutdown(std::net::Shutdown::Both);
+                }
+            });
+            let result = (|| {
+                let name = rustls::pki_types::ServerName::try_from(host.to_string()).map_err(|e| e.to_string())?;
+                let mut tls = ClientConnection::new(probe_config(), name).map_err(|e| e.to_string())?;
+                let mut stream = rustls::Stream::new(&mut tls, &mut sock);
+                if is_gemini_web_host(host) {
+                    write!(stream, "HEAD / HTTP/1.1\r\nHost: {host}\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n")
+                        .map_err(dns_probe_io_error)?;
+                    let response = read_head_probe(&mut stream)?;
+                    classify_head_probe(&response, started.elapsed())
+                } else {
+                    write!(stream, "POST /v1internal:loadCodeAssist HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n{{}}")
+                        .map_err(dns_probe_io_error)?;
+                    let response = read_dns_probe(&mut stream)?;
+                    classify_dns_probe(&response, started.elapsed())
+                }
+            })();
+            // Cancels the deadline even on TLS/HTTP failure; no detached timers.
+            let _ = tx.send(());
+            result
+        })
+    })();
+    probe.unwrap_or_else(crate::dns_route::Probe::Failed)
+}
+
+fn dns_probe_io_error(error: io::Error) -> String {
+    // A certificate's SANs can identify a private upstream. Log the validation
+    // failure without copying those names into a report or a public log.
+    if matches!(error.get_ref().and_then(|e| e.downcast_ref::<rustls::Error>()),
+        Some(rustls::Error::InvalidCertificate(_))) {
+        "TLS certificate validation failed for the requested Google host".into()
+    } else {
+        error.to_string()
+    }
+}
+
+/// Stop on the HTTP message boundary, not TLS close_notify: some proxies keep
+/// the connection open or close TCP without a TLS shutdown after a whole reply.
+fn read_dns_probe(reader: &mut impl Read) -> Result<Vec<u8>, String> {
+    let mut raw = Vec::new();
+    loop {
+        if raw.len() >= 16 * 1024 { return Err("DNS probe response is too large".into()); }
+        let mut buf = [0; 1024];
+        let n = reader.read(&mut buf).map_err(dns_probe_io_error)?;
+        raw.extend_from_slice(&buf[..n]);
+        if let Some(end) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+            let head = String::from_utf8_lossy(&raw[..end]).to_ascii_lowercase();
+            let body = &raw[end + 4..];
+            if head.lines().any(|l| l.starts_with("transfer-encoding:") && l.contains("chunked")) {
+                if let Some(decoded) = dns_probe_chunks(body)? {
+                    let mut response = raw[..end + 4].to_vec();
+                    response.extend(decoded);
+                    return Ok(response);
+                }
+            } else if let Some(length) = head.lines().find_map(|l| l.strip_prefix("content-length:")) {
+                let length: usize = length.trim().parse().map_err(|_| "invalid probe Content-Length")?;
+                if length > 16 * 1024 { return Err("DNS probe body is too large".into()); }
+                if body.len() >= length { return Ok(raw[..end + 4 + length].to_vec()); }
+            } else if n == 0 {
+                return Ok(raw);
+            }
+        }
+        if n == 0 { return Err("truncated DNS probe response".into()); }
+    }
+}
+
+fn dns_probe_chunks(mut raw: &[u8]) -> Result<Option<Vec<u8>>, String> {
+    let mut out = Vec::new();
+    loop {
+        let Some(end) = raw.windows(2).position(|w| w == b"\r\n") else { return Ok(None); };
+        let line = std::str::from_utf8(&raw[..end]).map_err(|_| "invalid probe chunk")?;
+        let size = usize::from_str_radix(line.split(';').next().unwrap_or("").trim(), 16)
+            .map_err(|_| "invalid probe chunk size")?;
+        raw = &raw[end + 2..];
+        if size == 0 {
+            return Ok((raw.starts_with(b"\r\n") || raw.windows(4).any(|w| w == b"\r\n\r\n")).then_some(out));
+        }
+        let end = size.checked_add(2).filter(|n| *n <= 16 * 1024).ok_or("probe chunk too large")?;
+        if raw.len() < end { return Ok(None); }
+        if &raw[size..end] != b"\r\n" { return Err("invalid probe chunk boundary".into()); }
+        out.extend_from_slice(&raw[..size]);
+        raw = &raw[end..];
+    }
+}
+
+/// Reads only the HTTP status line and headers for a `HEAD` probe (no body).
+fn read_head_probe(reader: &mut impl Read) -> Result<Vec<u8>, String> {
+    let mut raw = Vec::new();
+    loop {
+        if raw.len() >= 16 * 1024 { return Err("DNS HEAD probe response is too large".into()); }
+        let mut buf = [0; 1024];
+        let n = reader.read(&mut buf).map_err(dns_probe_io_error)?;
+        raw.extend_from_slice(&buf[..n]);
+        if let Some(end) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+            return Ok(raw[..end + 4].to_vec());
+        }
+        if n == 0 {
+            if raw.is_empty() {
+                return Err("empty DNS HEAD probe response".into());
+            }
+            return Ok(raw);
+        }
+    }
+}
+
+fn classify_head_probe(response: &[u8], latency: Duration) -> Result<crate::dns_route::Probe, String> {
+    let text = String::from_utf8_lossy(response).to_ascii_lowercase();
+    let status = text.lines().next().and_then(|line| {
+        let mut parts = line.split_whitespace();
+        parts.next().filter(|v| v.starts_with("http/"))?;
+        parts.next()?.parse::<u16>().ok()
+    }).ok_or("ответ не похож на HTTP")?;
+    if status < 500 {
+        Ok(crate::dns_route::Probe::Reachable(latency))
+    } else {
+        Err(format!("Google HTTP {status}"))
+    }
+}
+
+fn classify_dns_probe(response: &[u8], latency: Duration) -> Result<crate::dns_route::Probe, String> {
+    let text = String::from_utf8_lossy(response).to_ascii_lowercase();
+    let status = text.lines().next().and_then(|line| {
+        let mut parts = line.split_whitespace();
+        parts.next().filter(|v| v.starts_with("http/"))?;
+        parts.next()?.parse::<u16>().ok()
+    }).ok_or("ответ не похож на HTTP")?;
+    if text.contains("user location is not supported") {
+        return Ok(crate::dns_route::Probe::Refused);
+    }
+    match status {
+        200..=299 | 401 | 403 | 404 => Ok(crate::dns_route::Probe::Reachable(latency)),
+        _ => Err(format!("Google HTTP {status}")),
+    }
+}
+
+#[cfg(test)]
+mod dns_probe_tests {
+    use super::*;
+
+    #[test]
+    fn reads_a_complete_reply_without_waiting_for_tls_shutdown() {
+        struct Reply;
+        impl Read for Reply {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                let reply = b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 2\r\n\r\n{}";
+                if buf.len() < reply.len() { panic!("fixture buffer too small"); }
+                buf[..reply.len()].copy_from_slice(reply);
+                Ok(reply.len())
+            }
+        }
+        let response = read_dns_probe(&mut Reply).unwrap();
+        assert!(matches!(classify_dns_probe(&response, Duration::ZERO), Ok(crate::dns_route::Probe::Reachable(_))));
+    }
+
+    #[test]
+    fn a_chunked_region_refusal_is_not_a_reachable_proxy() {
+        let raw = b"HTTP/1.1 400 Bad Request\r\nTransfer-Encoding: chunked\r\n\r\nc\r\nUser locatio\r\n12\r\nn is not supported\r\n0\r\n\r\n";
+        let response = read_dns_probe(&mut &raw[..]).unwrap();
+        assert!(matches!(classify_dns_probe(&response, Duration::ZERO), Ok(crate::dns_route::Probe::Refused)));
+    }
+
+    #[test]
+    fn truncated_or_failing_http_is_not_accepted() {
+        assert!(read_dns_probe(&mut &b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 8\r\n\r\n{}"[..]).is_err());
+        assert!(read_dns_probe(&mut &b"HTTP/1.1 400 Bad Request\r\nTransfer-Encoding: chunked\r\n\r\nffffffffff\r\n"[..]).is_err());
+        assert!(classify_dns_probe(b"HTTP/1.1 503 Unavailable\r\n\r\n", Duration::ZERO).is_err());
+    }
+}
+
+/// Times the user's VPN as a route, the same request as the others. Only while
+/// a tunnel holds the default route and exits somewhere usable; otherwise the
+/// row is simply unmeasured.
+pub fn probe_vpn() {
+    if !crate::net::tunnel_up() || vpn_exit() != Some(true) {
+        routes::record_failure(routes::Kind::Vpn);
+        return;
+    }
+    let started = Instant::now();
+    let addrs: Vec<_> = crate::resolvers::genuine_a(DIRECT_PROBE_HOST)
+        .into_iter()
+        .map(|a| std::net::SocketAddr::from((a, 443)))
+        .collect();
+    let outcome = connect_addrs(addrs, DIRECT_OPEN_BUDGET, 0).and_then(probe_request);
+    match outcome {
+        Ok(()) => routes::record(routes::Kind::Vpn, started.elapsed()),
+        Err(why) => {
+            routes::probe_failed(routes::Kind::Vpn);
+            crate::dns_forwarder::log_proxy(&format!("через VPN не отвечает: {}", why));
+        }
+    }
+}
+
+/// One small request over an open socket: TLS to the gate host, a `GET`, an
+/// HTTP answer. What every route is timed by.
+fn probe_request(mut sock: TcpStream) -> Result<(), String> {
+    sock.set_read_timeout(Some(DIRECT_PROBE_BUDGET)).ok();
+    sock.set_write_timeout(Some(DIRECT_PROBE_BUDGET)).ok();
+    let name =
+        rustls::pki_types::ServerName::try_from(DIRECT_PROBE_HOST).map_err(|e| e.to_string())?;
+    let mut tls = ClientConnection::new(probe_config(), name).map_err(|e| e.to_string())?;
+    let mut stream = rustls::Stream::new(&mut tls, &mut sock);
+    let req = format!(
+        "GET /v1internal:probe HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+        DIRECT_PROBE_HOST
+    );
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|e| format!("рукопожатие: {}", e))?;
+    let mut buf = [0u8; 64];
+    let n = stream
+        .read(&mut buf)
+        .map_err(|e| format!("ответа нет: {}", e))?;
+    if n > 0 && buf.starts_with(b"HTTP/") {
+        Ok(())
+    } else {
+        Err("ответ не похож на HTTP".to_string())
+    }
+}
+
+/// `CONNECT host:port HTTP/1.1` and the headers after it, up to the blank line.
+///
+/// Returns the target. Anything that is not a CONNECT is refused rather than
+/// guessed at: this proxy exists for one client and one method.
+#[cfg(test)]
+fn read_connect(sock: &mut TcpStream) -> Request {
+    read_request(sock, false)
+}
+
+fn read_request(sock: &mut TcpStream, paid: bool) -> Request {
+    let mut head = Vec::new();
+    let mut byte = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        if head.len() > 8 * 1024 {
+            return Request::Malformed;
+        }
+        match sock.read(&mut byte) {
+            // The client hung up, or never spoke inside REQUEST_IDLE. Neither is
+            // a request to refuse, and answering one is worse than silence: a
+            // pooling client - Node opens proxy sockets before it has anything
+            // to send - would find a status line where its CONNECT response
+            // belongs. That was the whole of "Proxy connection ended before
+            // receiving CONNECT response": a 10 s timeout writing 405 into a
+            // socket the client had not used yet.
+            Ok(0) | Err(_) => return Request::Gone,
+            Ok(_) => head.push(byte[0]),
+        }
+    }
+    let head = String::from_utf8_lossy(&head);
+    if let Some((host, port)) = parse_connect(&head) {
+        return Request::Connect(host, port);
+    }
+    if paid {
+        if let Some((host, port, head)) = crate::paid::plain_http(&head) {
+            return Request::Http(host, port, head);
+        }
+    }
+    Request::Malformed
+}
+
+/// What arrived on a freshly accepted socket.
+#[derive(Debug, PartialEq, Eq)]
+enum Request {
+    Connect(String, u16),
+    Http(String, u16, Vec<u8>),
+    /// Something that is not a CONNECT. Answered, because the client is there.
+    Malformed,
+    /// Nothing arrived. Closed in silence, because there is nobody to answer.
+    Gone,
+}
+
+fn parse_connect(head: &str) -> Option<(String, u16)> {
+    let line = head.lines().next()?;
+    let mut parts = line.split_whitespace();
+    if !parts.next()?.eq_ignore_ascii_case("CONNECT") {
+        return None;
+    }
+    let target = parts.next()?;
+    let (host, port) = target.rsplit_once(':')?;
+    // An IPv6 literal is bracketed; strip them so the name is usable as an SNI.
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    if host.is_empty() {
+        return None;
+    }
+    Some((host.to_string(), port.parse().ok()?))
+}
+
+#[cfg_attr(not(relay), allow(dead_code))]
+pub(crate) fn would_block(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+    )
+}
+
+/// Raw byte tunnel, for everything this proxy has no business decrypting.
+fn tunnel(mut client: TcpStream, host: &str, port: u16) {
+    let Ok(upstream) = connect_bounded(host, port, TUNNEL_OPEN_BUDGET) else {
+        // The client is still waiting for a status line; without one it sits
+        // there until it gives up, which reads as "the proxy hung" rather than
+        // "that host is unreachable".
+        client.write_all(RESP_BAD_GATEWAY).ok();
+        return;
+    };
+    if client.write_all(RESP_ESTABLISHED).is_err() {
+        return;
+    }
+    splice(client, upstream);
+}
+
+/// A writer that records what it actually handed on, for the tunnel's own
+/// activity stamp.
+///
+/// The *writer* and not the reader: bytes read from one socket may still be
+/// sitting in this process, and a tunnel is carrying only what the far end has
+/// taken. It costs `io::copy`'s fd-to-fd specialisation on Linux, which is a
+/// trade this tunnel can afford - it moves a token stream, not a file.
+struct Marked<'a, W: Write> {
+    inner: &'a mut W,
+    activity: Option<&'a routes::Activity>,
+    to_client: bool,
+}
+
+impl<W: Write> Write for Marked<'_, W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        if n > 0 {
+            if let Some(a) = self.activity {
+                if self.to_client {
+                    a.to_client(n as u64);
+                } else {
+                    a.to_upstream(n as u64);
+                }
+            }
+        }
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// Moves raw bytes between two sockets until one of them ends.
+///
+/// Split out of `tunnel` because a tunnel through the user's proxy is the same
+/// splice with a socket that was opened differently - and a second copy of the
+/// teardown discipline below would be a second place to get it wrong.
+pub(crate) fn splice(mut client: TcpStream, mut upstream: TcpStream) {
+    // A tunnel sets its own idle policy, whatever the two sockets were carrying
+    // when they got here - the accept loop's silence limit on one, a CONNECT
+    // reply budget on the other. Neither is a tunnel policy, and a stray one is
+    // not harmless: `upstream::open`'s ten-second reply budget rode into the
+    // splice and killed every pooled connection at 10.3 s of silence. `io::copy`
+    // reads a timeout as the end of the stream, so the tunnel simply closed; the
+    // language server saw its pooled connection die on the next write and
+    // reconnected, over and over - 35 tunnels in 25 seconds, which is what a long
+    // hang on "Authenticating" looks like from this side. Only the relay route
+    // escaped it, because it pumps its own sockets (I37).
+    //
+    // None, rather than a reaper: expiring an idle tunnel is a real policy with a
+    // real risk of cutting a live stream (P4), and it belongs with the payload
+    // clock in the relay's pump, not smuggled in as a socket option.
+    for s in [&client, &upstream] {
+        s.set_read_timeout(None).ok();
+        s.set_write_timeout(None).ok();
+    }
+    let Ok(mut client_w) = client.try_clone() else {
+        return;
+    };
+    let Ok(mut upstream_w) = upstream.try_clone() else {
+        return;
+    };
+    // Raw bytes need no shared TLS state, so the simple two-thread shape works
+    // here even though the intercepted path cannot use it.
+    //
+    // A gate tunnel's upstream is handed to the route table, so a refused
+    // route's tunnels can be closed on *both* sides (`routes::blame`, D26):
+    // closing only the client side left the other direction in a blocking read
+    // on an idle Google connection until Google closed it, minutes later (G52).
+    routes::attach_upstream(&upstream);
+    // What the tunnel is carrying, and when it last carried anything. The route
+    // table reads it to tell an answer still streaming from a pooled connection
+    // the client keeps feeding refused requests (D32). `None` for every tunnel
+    // that is not a gate tunnel - `splice` carries those too.
+    let activity = routes::serving_activity();
+    let up_activity = activity.clone();
+    let up = thread::spawn(move || {
+        let moved = {
+            let mut sink = Marked {
+                inner: &mut upstream_w,
+                activity: up_activity.as_deref(),
+                to_client: false,
+            };
+            io::copy(&mut client, &mut sink)
+        };
+        match moved {
+            // The client finished sending. Pass the half-close on rather than
+            // tearing the socket down: a client that half-closes still wants
+            // the answer, and the upstream closing its side in turn is what
+            // ends the other direction.
+            Ok(_) => {
+                upstream_w.shutdown(std::net::Shutdown::Write).ok();
+            }
+            // Broken, or cut from outside: nobody will read anything more.
+            Err(_) => {
+                upstream_w.shutdown(std::net::Shutdown::Both).ok();
+            }
+        }
+        moved
+    });
+    {
+        let mut sink = Marked {
+            inner: &mut client_w,
+            activity: activity.as_deref(),
+            to_client: true,
+        };
+        io::copy(&mut upstream, &mut sink).ok();
+    }
+    // FIN first, and only then the full shutdown that releases the thread still
+    // reading from this socket. Going straight to `Both` closes it with whatever
+    // the client had already sent still unread, and Windows answers unread bytes
+    // with RST - which a pooling client reports as "An existing connection was
+    // forcibly closed by the remote host" instead of quietly reconnecting.
+    client_w.shutdown(std::net::Shutdown::Write).ok();
+    thread::sleep(PUMP_MAX_SLEEP);
+    client_w.shutdown(std::net::Shutdown::Both).ok();
+    up.join().ok();
+}
+
+/// Longest one candidate address may take - connect *and* TLS together - before
+/// the next one deserves the rest of the budget.
+///
+/// Sized so a pool of several is actually walked: the relay's whole-route budget
+/// is 8 s, and at this slice three addresses get a real attempt instead of one
+/// black-holing address consuming almost all of it.
+#[cfg_attr(not(relay), allow(dead_code))]
+pub const UPSTREAM_PROBE_BUDGET: Duration = Duration::from_millis(2500);
+
+/// Drives `conn` to a completed handshake over `sock` before `deadline`, or gives
+/// up.
+///
+/// Blocking with timeouts on purpose: this runs before the client has been told
+/// anything, so waiting here is honest, and the alternative - discovering a dead
+/// upstream halfway through a tunnel - has no way back.
+#[cfg_attr(not(relay), allow(dead_code))]
+fn handshake(
+    conn: &mut ClientConnection,
+    sock: &mut TcpStream,
+    deadline: Instant,
+) -> Result<(), String> {
+    let left = deadline.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        return Err("таймаут".to_string());
+    }
+    sock.set_nonblocking(false).ok();
+    // The socket timeouts come from the caller's deadline, not from a constant of
+    // our own. A fixed six seconds here is not a local decision: it is spent out of
+    // whatever budget the caller is holding, and one address that completes TCP and
+    // then black-holes TLS ate almost all of the relay pool's eight seconds, so the
+    // address that actually worked was never reached (G7, one layer up).
+    sock.set_read_timeout(Some(left)).ok();
+    sock.set_write_timeout(Some(left)).ok();
+    while conn.is_handshaking() {
+        if Instant::now() >= deadline {
+            return Err("таймаут".to_string());
+        }
+        if conn.wants_write() {
+            conn.write_tls(sock).map_err(|e| e.to_string())?;
+        }
+        if conn.wants_read() {
+            match conn.read_tls(sock) {
+                Ok(0) => return Err("апстрим закрыл соединение".to_string()),
+                Ok(_) => conn.process_new_packets().map_err(|e| e.to_string())?,
+                Err(e) => return Err(e.to_string()),
+            };
+        }
+    }
+    Ok(())
+}
+
+/// Tries the fast relay route for a gate host, else hands the client straight
+/// back so `serve` uses the direct tunnel. The only place the private relay
+/// module is touched: a build compiled from the public source has no such module
+/// (`cfg(not(relay))`) and always falls through to the DNS route.
+#[cfg(relay)]
+fn try_relay_route(client: TcpStream, host: &str, port: u16) -> Result<(), TcpStream> {
+    if port == 443 && relay::relay_available() && is_free_routed_host(host) {
+        relay::relay_tunnel(client, host, port)
+    } else {
+        Err(client)
+    }
+}
+
+#[cfg(not(relay))]
+fn try_relay_route(client: TcpStream, _host: &str, _port: u16) -> Result<(), TcpStream> {
+    Err(client)
+}
+
+fn try_group(client: TcpStream, _host: &str, _port: u16) -> Result<(), TcpStream> {
+    Err(client)
+}
+
+/// Tries the built-in exits for a gate host, else hands the client straight back.
+/// The only place the private exits module is touched; a build from the public
+/// source has no such module and falls through to the relay and the DNS route.
+#[cfg(exits)]
+fn try_builtin_exit(client: TcpStream, host: &str, port: u16) -> Result<(), TcpStream> {
+    if port == 443 && is_free_routed_host(host) && exits::available() {
+        exits::tunnel(client, host, port)
+    } else {
+        Err(client)
+    }
+}
+
+#[cfg(not(exits))]
+fn try_builtin_exit(client: TcpStream, _host: &str, _port: u16) -> Result<(), TcpStream> {
+    Err(client)
+}
+
+#[cfg(windows)]
+fn detect_paid_app(
+    client: &TcpStream,
+    active: &[crate::paid::PaidApp],
+) -> Option<crate::paid::PaidApp> {
+    use crate::paid::PaidApp::{AntigravityCli, AntigravityDesktop, ChatGptDesktop, CodexCli};
+    crate::portcheck::client_image(client).and_then(|image| {
+        if is_desktop_proxy_client(&image) {
+            Some(AntigravityDesktop)
+        } else if is_antigravity_cli_client(&image) {
+            Some(AntigravityCli)
+        } else if crate::paid_windows::is_chatgpt_desktop_image(&image)
+            || (active.contains(&ChatGptDesktop)
+                && !active.contains(&CodexCli)
+                && crate::paid_windows::is_chatgpt_shared_daemon_image(&image))
+        {
+            Some(ChatGptDesktop)
+        } else if crate::paid_windows::is_codex_cli_image(&image) {
+            Some(CodexCli)
+        } else {
+            None
+        }
+    })
+}
+
+#[cfg(not(windows))]
+fn detect_paid_app(
+    _client: &TcpStream,
+    _active: &[crate::paid::PaidApp],
+) -> Option<crate::paid::PaidApp> {
+    None
+}
+
+fn should_route_free_port_to_paid(
+    app: Option<crate::paid::PaidApp>,
+    active: &[crate::paid::PaidApp],
+) -> Option<crate::paid::PaidApp> {
+    app.filter(|a| active.contains(a))
+}
+
+fn forward_paid(
+    mut client: TcpStream,
+    host: &str,
+    port: u16,
+    http: Option<&[u8]>,
+    app: Option<crate::paid::PaidApp>,
+    active: &[crate::paid::PaidApp],
+) {
+    #[cfg(windows)]
+    if !crate::paid_windows::kill_switch_configured(active) {
+        client.write_all(RESP_BAD_GATEWAY).ok();
+        return;
+    }
+    #[cfg(not(windows))]
+    let _ = active;
+    client.set_read_timeout(None).ok();
+    if let Ok(peer) = client.try_clone() {
+        if let Err(error) = crate::paid::serve(peer, host, port, http, app) {
+            if !error.starts_with("PAID отказ") && !error.starts_with("Телеметрия заблокирована") {
+                crate::dns_forwarder::log_proxy(&error);
+            }
+            client.write_all(RESP_BAD_GATEWAY).ok();
+        }
+    } else {
+        client.write_all(RESP_BAD_GATEWAY).ok();
+    }
+}
+
+fn serve(mut client: TcpStream, _if_index: u32) {
+    client.set_read_timeout(Some(REQUEST_IDLE)).ok();
+    let (host, port) = match read_request(&mut client, false) {
+        Request::Connect(host, port) => (host, port),
+        Request::Http(_, _, _) | Request::Malformed => {
+            client.write_all(RESP_NOT_ALLOWED).ok();
+            return;
+        }
+        Request::Gone => return,
+    };
+    let active = crate::paid::active_apps();
+    if let Some(paid_app) =
+        should_route_free_port_to_paid(detect_paid_app(&client, &active), &active)
+    {
+        forward_paid(client, &host, port, None, Some(paid_app), &active);
+        return;
+    }
+    serve_free_connect(client, &host, port);
+}
+
+fn serve_free_connect(client: TcpStream, host: &str, port: u16) {
+    // Four routes for a gate host, each handing the client back untouched if it
+    // cannot serve it, in the order the route table puts them (routes.rs):
+    //
+    //   - the user's own proxy, when they gave us one, always first. They typed
+    //     it in by hand, it is theirs rather than a third party we chose for
+    //     them, and silently overriding what somebody configured is not a speed
+    //     optimisation.
+    //   - the rest by measured speed: a plain direct tunnel to the address the
+    //     DNS layer substituted (0.28 s when last measured), a built-in exit -
+    //     somebody else's CONNECT proxy in a permitted region, which lifts the
+    //     gate outright (S25) - and the relay, cert-free but revocable.
+    //
+    // The table, not a fixed ladder, because the ladder was a guess about speed
+    // that the measurements contradicted (kb/rivals.md Fact 3); and a route
+    // that just carried a region 400 goes to the back (ls_log). Nothing is
+    // decided before `200 Connection Established` goes out, so falling from
+    // one to the next costs the client nothing (I35), and a tunnel already
+    // open keeps its route whatever the table says next.
+    if port == 443 && is_free_routed_host(host) {
+        let _gate = routes::begin_gate_connection(&client, host);
+        serve_gate(client, host, port);
+        return;
+    }
+
+    if port == 443
+        && (is_gemini_proxy_host(host)
+            || (free_gemini_active() && is_google_domain(host) && is_gemini_desktop_client(&client)))
+    {
+        let mut c = client;
+        c = match try_own_proxy(c, host, port) {
+            Ok(()) => return,
+            Err(returned) => returned,
+        };
+        c = match try_group(c, host, port) {
+            Ok(()) => return,
+            Err(returned) => returned,
+        };
+        c.set_read_timeout(None).ok();
+        tunnel(c, host, port);
+        return;
+    }
+
+    // Everything that is not a gate host is a plain direct tunnel - including
+    // every other `*.googleapis.com` (e.g. `storage.googleapis.com`, which the
+    // Desktop app loads at startup). The proxy terminates no TLS and holds no CA:
+    // MITMing those hosts with a certificate no client trusts is exactly what
+    // black-screened the Desktop app with `BadCertificate`. The gate hosts are
+    // reached cert-free through the routes above; nothing here needs a CA.
+    client.set_read_timeout(None).ok();
+    tunnel(client, host, port);
+}
+
+/// The most one gate connection may spend walking routes that fail to open.
+/// A client that came in through the loopback door is already in its TLS
+/// handshake timer (10 s in Go) while this runs; past this the connection is
+/// given up, and the routes that failed on it have stepped aside
+/// (`routes::stumble`), so the client's retry goes straight to one that opens.
+const GATE_OPEN_BUDGET: Duration = Duration::from_secs(12);
+
+/// Walks the route table for one gate connection.
+fn serve_gate(client: TcpStream, host: &str, port: u16) {
+    let started = Instant::now();
+    let mut client = client;
+    let mut tried_direct = false;
+    let mut tried: Vec<&'static str> = Vec::new();
+    for kind in routes::order(|k| route_usable(k, host)) {
+        if started.elapsed() >= GATE_OPEN_BUDGET {
+            break;
+        }
+        let attempt = match kind {
+            routes::Kind::Own => try_own_proxy(client, host, port),
+            routes::Kind::Group => try_group(client, host, port),
+            routes::Kind::Exits => try_builtin_exit(client, host, port),
+            routes::Kind::Relay => try_relay_route(client, host, port),
+            routes::Kind::Direct => {
+                tried_direct = true;
+                try_direct(client, host, port)
+            }
+            routes::Kind::Vpn => try_vpn(client, host, port),
+        };
+        client = match attempt {
+            Ok(()) => return,
+            // Failed before any `200`: not the gate, just a route that would not
+            // open. Out of the way of the next few connections.
+            Err(returned) => {
+                tried.push(kind.label());
+                routes::stumble(kind);
+                returned
+            }
+        };
+    }
+    // Every route refused. Where the direct route was left out of the table (a
+    // passthrough answer, or benched), it is tried anyway as the last resort -
+    // a genuine Google address that answers 400 still beats a client with no
+    // status line at all, and the refusal it earns is what the watch learns
+    // from. Through the relay's pool, never the system resolver: with the
+    // loopback listener up, that one answers with our own address.
+    if !tried_direct && started.elapsed() < GATE_OPEN_BUDGET {
+        client.set_read_timeout(None).ok();
+        if let Ok(upstream) = connect_gate_direct(host, port, DIRECT_OPEN_BUDGET) {
+            if client.write_all(RESP_ESTABLISHED).is_ok() {
+                routes::note_used(routes::Kind::Direct);
+                splice(client, upstream);
+            }
+            return;
+        }
+        tried.push("напрямую (резерв)");
+    }
+    let tried_text = if tried.is_empty() {
+        "нет доступных маршрутов".to_string()
+    } else {
+        tried.join(", ")
+    };
+    let vpn_state = match vpn_exit() {
+        Some(true) => "ok",
+        Some(false) => "blocked",
+        None => "unknown",
+    };
+    crate::dns_forwarder::log_proxy(&format!(
+        "gate {host}: 502 — ни один маршрут не открылся (пробовали: {tried_text}; tunnel={}, vpn_exit={vpn_state})",
+        crate::net::tunnel_up()
+    ));
+    client.write_all(RESP_BAD_GATEWAY).ok();
+}
+
+/// Whether the proxy's listener is bound. The loopback listener hands its
+/// connections to this one, so it is only worth answering DNS with a loopback
+/// address while both are up.
+static PROXY_BOUND: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static PAID_BOUND: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn bound() -> bool {
+    PROXY_BOUND.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn paid_bound() -> bool {
+    PAID_BOUND.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// How long a taken port is given to come free, and how often it is retried.
+/// Fifteen seconds: long enough for somebody's ephemeral socket to close, short
+/// enough that a permanently reserved port is reported while the user is still
+/// looking at the menu.
+const BIND_TRIES: u32 = 6;
+const BIND_RETRY_WAIT: Duration = Duration::from_secs(3);
+
+/// Takes the fixed port, retrying while something else holds it.
+///
+/// 53129 is inside Windows' **default dynamic port range** (49152-65535), so it
+/// can be sitting in somebody's ephemeral client socket at the moment the relay
+/// starts - a race that resolves itself in seconds. It can also be inside a range
+/// Hyper-V/WSL/Docker has reserved (`netsh int ipv4 show excludedportrange`),
+/// which never resolves; the retries cost 15 s and the log line then says which
+/// of the two it was. Either way the caller must not claim the route: without a
+/// listener the `HTTPS_PROXY` naming it breaks the machine's proxy-aware traffic
+/// (G31), which is why the variable is only set once this has succeeded.
+///
+/// Since `2.15.0_2` a port that cannot be had is diagnosed (`portcheck`) and,
+/// unless the refusal is security software's (which follows this program to any
+/// port), the proxy moves to one outside the dynamic range and records it
+/// (`adopt`), so the variable written after it names the port that answers.
+fn bind_listener() -> Result<TcpListener, crate::gate::Blocker> {
+    bind_from_slot(port(), &FALLBACK_PORTS, "proxy", adopt)
+}
+
+#[cfg(test)]
+fn bind_from(first: u16, fallbacks: &[u16]) -> Result<TcpListener, crate::gate::Blocker> {
+    bind_from_slot(first, fallbacks, "proxy", adopt)
+}
+
+fn bind_from_slot(
+    first: u16,
+    fallbacks: &[u16],
+    blocker_what: &str,
+    adopt_fn: fn(u16),
+) -> Result<TcpListener, crate::gate::Blocker> {
+    let mut failed: Option<(std::io::Error, crate::portcheck::Cause)> = None;
+    for attempt in 0..BIND_TRIES {
+        match TcpListener::bind(addr_at(first)) {
+            Ok(listener) => {
+                if attempt > 0 {
+                    crate::dns_forwarder::log_proxy(&format!(
+                        "порт {} освободился с {}-й попытки",
+                        first,
+                        attempt + 1
+                    ));
+                }
+                adopt_fn(first);
+                return Ok(listener);
+            }
+            Err(e) => {
+                // Looked at once: which of the causes it is does not change
+                // between tries, and the look costs a `netsh`.
+                let cause = match failed.take() {
+                    Some((_, cause)) => cause,
+                    None => crate::portcheck::diagnose(addr_at(first), &e),
+                };
+                // A reservation or another program's listener does not go away
+                // in fifteen seconds; a borrowed ephemeral port does.
+                let lasting = matches!(
+                    cause,
+                    crate::portcheck::Cause::Reserved | crate::portcheck::Cause::Held(_)
+                );
+                failed = Some((e, cause));
+                if lasting {
+                    break;
+                }
+                if attempt + 1 < BIND_TRIES {
+                    thread::sleep(BIND_RETRY_WAIT);
+                }
+            }
+        }
+    }
+    let Some((err, cause)) = failed else {
+        unreachable!("BIND_TRIES is not zero")
+    };
+    if cause.another_port_helps() {
+        for other in fallbacks.iter().copied().filter(|p| *p != first) {
+            if let Ok(listener) = TcpListener::bind(addr_at(other)) {
+                crate::dns_forwarder::log_proxy(&format!(
+                    "порт {} недоступен ({}) — локальный прокси перенесён на {}",
+                    first, err, other
+                ));
+                adopt_fn(other);
+                return Ok(listener);
+            }
+        }
+    }
+    Err(cause.blocker(blocker_what, addr_at(first), &err))
+}
+
+/// How often a listener that could not be bound is tried again. A user who adds
+/// the antivirus exception or closes the program holding the port gets the
+/// bypass back within a minute, without a restart (P53).
+pub const REBIND_EVERY: Duration = Duration::from_secs(60);
+
+/// Runs the proxy until the process ends. Never returns while the socket holds;
+/// while it cannot be had, says why (`gate::set_blocker`) and keeps trying.
+pub fn run(if_index: u32) -> Result<(), String> {
+    let mut said: Option<crate::gate::Blocker> = None;
+    let listener = loop {
+        match bind_listener() {
+            Ok(listener) => {
+                if said.is_some() {
+                    crate::dns_forwarder::log_proxy(&format!(
+                        "локальный прокси поднялся на порту {}",
+                        port()
+                    ));
+                    crate::gate::set_blocker("proxy", None);
+                }
+                break listener;
+            }
+            Err(blocker) => {
+                // Logged when the reason changes, not every minute.
+                if said.as_ref() != Some(&blocker) {
+                    crate::dns_forwarder::log_proxy(&format!(
+                        "not started: не занять {} — {} ({})",
+                        blocker.addr,
+                        blocker.error,
+                        match blocker.cause.as_str() {
+                            "held" if !blocker.by.is_empty() =>
+                                format!("порт занят программой {}", blocker.by),
+                            "held" => "порт занят другой программой".to_string(),
+                            "reserved" => "порт зарезервирован Windows".to_string(),
+                            "denied" => "доступ запрещён — антивирус или файрвол".to_string(),
+                            _ => "причина не определена".to_string(),
+                        }
+                    ));
+                    said = Some(blocker.clone());
+                }
+                // Written every try, not only on a change: the record is dropped
+                // as stale after `gate::STALE_AFTER`, and on Linux this is the
+                // only thing that writes it - the card would go while the
+                // problem stayed.
+                crate::gate::set_blocker("proxy", Some(blocker));
+                thread::sleep(REBIND_EVERY);
+            }
+        }
+    };
+    PROXY_BOUND.store(true, std::sync::atomic::Ordering::Relaxed);
+    // Costs a loopback socket and nothing else: no key is generated, nothing is
+    // put in a trust store, and a client that never points at this port never
+    // notices it is here.
+
+    for stream in listener.incoming() {
+        let Ok(stream) = stream else { continue };
+        thread::spawn(move || serve(stream, if_index));
+    }
+    Ok(())
+}
+
+/// Runs the dedicated PAID loopback proxy on `paid_port()` (default 53130).
+pub fn run_paid() -> Result<(), String> {
+    let mut said: Option<crate::gate::Blocker> = None;
+    let listener = loop {
+        #[cfg(windows)]
+        let reserved_port = crate::paid_windows::protected_paid_port()
+            .or_else(|| crate::paid::enabled().then(paid_port));
+        #[cfg(not(windows))]
+        let reserved_port: Option<u16> = None;
+        // The persistent WFP rules and client settings point at the same socket.
+        let fallbacks: &[u16] = if reserved_port.is_some() {
+            &[]
+        } else {
+            &PAID_FALLBACK_PORTS
+        };
+        match bind_from_slot(
+            reserved_port.unwrap_or_else(paid_port),
+            fallbacks,
+            "paid_proxy",
+            adopt_paid,
+        ) {
+            Ok(listener) => {
+                if said.is_some() {
+                    crate::dns_forwarder::log_proxy(&format!(
+                        "локальный прокси PAID поднялся на порту {}",
+                        paid_port()
+                    ));
+                }
+                break listener;
+            }
+            Err(blocker) => {
+                let wait = if reserved_port.is_some() && blocker.cause == "held" {
+                    Duration::from_secs(3)
+                } else {
+                    REBIND_EVERY
+                };
+                if said.as_ref() != Some(&blocker) {
+                    crate::dns_forwarder::log_proxy(&format!(
+                        "paid proxy not started: не занять {} — {}",
+                        blocker.addr, blocker.error
+                    ));
+                    said = Some(blocker);
+                }
+                thread::sleep(wait);
+            }
+        }
+    };
+    PAID_BOUND.store(true, std::sync::atomic::Ordering::Relaxed);
+    for stream in listener.incoming() {
+        let Ok(stream) = stream else { continue };
+        thread::spawn(move || serve_paid(stream));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+pub(crate) fn is_antigravity_cli_client(image: &std::path::Path) -> bool {
+    let Some(name) = image.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    if !name.eq_ignore_ascii_case("agy.exe") {
+        return false;
+    }
+    let norm = image.to_string_lossy().to_ascii_lowercase();
+    !norm.contains("\\.gemini\\bin\\")
+}
+
+#[cfg(windows)]
+pub(crate) fn is_desktop_proxy_client(image: &std::path::Path) -> bool {
+    let Some(name) = image.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    let Some(parent) = image.parent() else {
+        return false;
+    };
+    if name.eq_ignore_ascii_case("Antigravity.exe") {
+        return parent.join("resources/bin/language_server.exe").is_file()
+            && crate::install_label(parent) == "Antigravity 2.0";
+    }
+    let name = name.to_ascii_lowercase();
+    name.starts_with("language_server")
+        && name.ends_with(".exe")
+        && parent.file_name().is_some_and(|name| name.eq_ignore_ascii_case("bin"))
+        && parent
+            .parent()
+            .and_then(std::path::Path::file_name)
+            .is_some_and(|name| name.eq_ignore_ascii_case("resources"))
+}
+
+fn serve_paid(mut client: TcpStream) {
+    client.set_read_timeout(Some(REQUEST_IDLE)).ok();
+    let (host, port, http) = match read_request(&mut client, true) {
+        Request::Connect(host, port) => (host, port, None),
+        Request::Http(host, port, head) => (host, port, Some(head)),
+        Request::Malformed => {
+            client.write_all(RESP_NOT_ALLOWED).ok();
+            return;
+        }
+        Request::Gone => return,
+    };
+    use crate::paid::PaidApp::{AntigravityCli, AntigravityDesktop, ChatGptDesktop, CodexCli};
+    // CLI and VS Code can keep the shared environment on this port after
+    // Desktop opts out. The connecting process is what identifies Desktop/CLI.
+    let active = crate::paid::active_apps();
+    let app = detect_paid_app(&client, &active);
+    let disabled_openai_client = matches!(
+        app,
+        Some(client @ (CodexCli | ChatGptDesktop)) if !active.contains(&client)
+    );
+    if active.is_empty() || disabled_openai_client {
+        client.write_all(RESP_BAD_GATEWAY).ok();
+        return;
+    }
+    let free_fallback = matches!(app, Some(AntigravityDesktop | AntigravityCli))
+        && app.is_some_and(|a| !active.contains(&a));
+    if free_fallback && http.is_none() {
+        serve_free_connect(client, &host, port);
+        return;
+    }
+    if !free_fallback {
+        forward_paid(client, &host, port, http.as_deref(), app, &active);
+        return;
+    }
+    client.write_all(RESP_BAD_GATEWAY).ok();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn connect_addrs_preserves_address_family_order() {
+        let ipv6 = TcpListener::bind("[::1]:0").unwrap();
+        let ipv4 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let v6 = ipv6.local_addr().unwrap();
+        let v4 = ipv4.local_addr().unwrap();
+
+        for addrs in [vec![v6, v4], vec![v4, v6]] {
+            let first = addrs[0];
+            let stream = connect_addrs(addrs, Duration::from_secs(2), 0).unwrap();
+            assert_eq!(stream.peer_addr().unwrap(), first);
+        }
+    }
+
+    #[test]
+    fn paid_and_free_listener_state_cannot_select_the_other_route() {
+        let file = std::env::temp_dir().join(format!("aiu-route-slot-{}.test", std::process::id()));
+        let unbound = std::sync::atomic::AtomicU16::new(0);
+        for port in std::iter::once(DEFAULT_PORT).chain(FALLBACK_PORTS) {
+            std::fs::write(&file, port.to_string()).unwrap();
+            assert!(!is_paid_port(port));
+            assert_eq!(
+                read_port_slot(&unbound, &file, DEFAULT_PORT, &FALLBACK_PORTS),
+                port
+            );
+            assert_eq!(
+                read_port_slot(&unbound, &file, DEFAULT_PAID_PORT, &PAID_FALLBACK_PORTS),
+                DEFAULT_PAID_PORT
+            );
+        }
+        for port in std::iter::once(DEFAULT_PAID_PORT).chain(PAID_FALLBACK_PORTS) {
+            std::fs::write(&file, port.to_string()).unwrap();
+            assert!(is_paid_port(port));
+            assert_eq!(
+                read_port_slot(&unbound, &file, DEFAULT_PAID_PORT, &PAID_FALLBACK_PORTS),
+                port
+            );
+            assert_eq!(
+                read_port_slot(&unbound, &file, DEFAULT_PORT, &FALLBACK_PORTS),
+                DEFAULT_PORT
+            );
+        }
+        std::fs::remove_file(file).unwrap();
+    }
+
+    #[test]
+    fn free_port_routes_active_paid_app_to_paid() {
+        use crate::paid::PaidApp::{AntigravityCli, AntigravityDesktop, ChatGptDesktop, CodexCli};
+        assert_eq!(
+            should_route_free_port_to_paid(Some(AntigravityDesktop), &[AntigravityDesktop]),
+            Some(AntigravityDesktop)
+        );
+        assert_eq!(
+            should_route_free_port_to_paid(Some(AntigravityCli), &[AntigravityCli]),
+            Some(AntigravityCli)
+        );
+        assert_eq!(
+            should_route_free_port_to_paid(Some(ChatGptDesktop), &[ChatGptDesktop]),
+            Some(ChatGptDesktop)
+        );
+        assert_eq!(
+            should_route_free_port_to_paid(Some(AntigravityDesktop), &[CodexCli]),
+            None
+        );
+        assert_eq!(
+            should_route_free_port_to_paid(None, &[AntigravityDesktop]),
+            None
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn desktop_proxy_client_matches_its_server_but_not_the_ide_or_cli() {
+        use std::path::Path;
+        assert!(is_desktop_proxy_client(Path::new(
+            r"C:\Apps\Antigravity\Resources\bin\language_server.exe"
+        )));
+        assert!(!is_desktop_proxy_client(Path::new(
+            r"C:\Apps\Antigravity IDE\resources\app\extensions\antigravity\bin\language_server.exe"
+        )));
+        assert!(!is_desktop_proxy_client(Path::new(
+            r"C:\Users\User\.gemini\bin\agy.exe"
+        )));
+        assert!(is_antigravity_cli_client(Path::new(
+            r"C:\Users\User\AppData\Local\agy\bin\agy.exe"
+        )));
+        assert!(!is_antigravity_cli_client(Path::new(
+            r"C:\Users\User\.gemini\bin\agy.exe"
+        )));
+    }
+
+    /// Live: what the direct route would dial for each gate host - on Linux the
+    /// provider pool's substituted address, never the system resolver's Google.
+    ///
+    ///     cargo test the_direct_route_dials_a_substituted_address -- --ignored --nocapture
+    #[test]
+    #[ignore = "needs a live network from a gated region; run with --ignored"]
+    fn the_direct_route_dials_a_substituted_address() {
+        for host in [
+            "cloudcode-pa.googleapis.com",
+            "daily-cloudcode-pa.googleapis.com",
+        ] {
+            match gate_direct_addrs(host, 443) {
+                Ok((addrs, pin)) => println!("{host:<36} -> {addrs:?} (pin {pin})"),
+                Err(why) => println!("{host:<36} -> refused: {why}"),
+            }
+        }
+    }
+
+    /// The listener check must answer about the socket, and a refused connection
+    /// must read as "no listener".
+    ///
+    /// This is the gate in front of `HTTPS_PROXY` (G31, I53). The helper it
+    /// replaces returned `true` when it could not parse its own URL, i.e. it
+    /// reported a dead proxy as a live one - the exact direction of error that
+    /// leaves a user-wide variable pointing at nothing.
+    #[test]
+    fn a_socket_nobody_holds_reads_as_no_listener() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("ephemeral port");
+        let addr = listener.local_addr().expect("addr");
+
+        assert!(answers_at(addr), "a bound port must answer");
+        assert!(
+            wait_at(addr, Duration::from_secs(1)),
+            "waiting on a bound port must return at once"
+        );
+
+        drop(listener);
+        assert!(!answers_at(addr), "a closed port must not answer");
+    }
+
+    /// And it must keep looking for the whole budget rather than deciding on one
+    /// probe: the port can be held for a few seconds by somebody's ephemeral
+    /// socket while `bind_listener` retries it.
+    #[test]
+    fn waiting_for_a_listener_that_never_comes_costs_the_budget_and_says_no() {
+        // Port 1, not an ephemeral one just released: the OS hands those out
+        // again, and any other test in this process that binds a listener while
+        // this one is waiting made it fail for a reason that has nothing to do
+        // with what it tests. Nothing listens on tcpmux on Windows.
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], 1));
+
+        let budget = Duration::from_millis(600);
+        let started = Instant::now();
+        assert!(!wait_at(addr, budget));
+        assert!(
+            started.elapsed() >= budget,
+            "gave up after {:?}, before the budget was spent",
+            started.elapsed()
+        );
+    }
+
+    /// A status line that lost its carriage returns is still valid Rust and
+    /// still compiles - it just produces a response no HTTP client accepts.
+    /// Written as raw byte values so no tool can normalise the test itself.
+    #[test]
+    fn status_lines_are_crlf_terminated() {
+        for line in [RESP_ESTABLISHED, RESP_BAD_GATEWAY, RESP_NOT_ALLOWED] {
+            assert_eq!(&line[line.len() - 4..], &[13u8, 10, 13, 10], "{:?}", line);
+            assert!(!line[..line.len() - 4].contains(&10u8), "{:?}", line);
+        }
+    }
+
+    /// A tunnel must not be closed by a budget that was only ever meant to bound
+    /// the CONNECT handshake.
+    ///
+    /// The regression this pins: `upstream::open` left its ten-second reply budget
+    /// on the socket it returned, `splice` handed that socket to `io::copy`, and a
+    /// timeout reads as end-of-stream - so every tunnel through the user's own
+    /// proxy or a built-in exit died at 10.3 s of silence. A pooling client
+    /// reconnects on the failed reuse, which showed up as a long hang on
+    /// "Authenticating" and 35 tunnels in 25 seconds in the log.
+    ///
+    /// Sixteen seconds of silence, comfortably past the old ten, then the tunnel
+    /// is used - a live client would fail here, not at the handshake.
+    ///
+    ///     cargo test an_idle_tunnel_outlives_the_connect_budget -- --ignored --nocapture
+    #[test]
+    #[ignore = "holds a tunnel open for 16 s against a real route; needs a live network"]
+    fn an_idle_tunnel_outlives_the_connect_budget() {
+        use rustls::pki_types::ServerName;
+        use rustls::ClientConnection;
+        use std::net::TcpListener;
+
+        const HOST: &str = "daily-cloudcode-pa.googleapis.com";
+        const IDLE: Duration = Duration::from_secs(16);
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bound");
+        let addr = listener.local_addr().expect("addr");
+        thread::spawn(move || {
+            let (sock, _) = listener.accept().expect("accepted");
+            serve(sock, 0);
+        });
+
+        let mut client = TcpStream::connect(addr).expect("connected");
+        client
+            .write_all(
+                format!("CONNECT {HOST}:443 HTTP/1.1\r\nHost: {HOST}:443\r\n\r\n").as_bytes(),
+            )
+            .expect("sent CONNECT");
+        let mut head = Vec::new();
+        let mut byte = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            assert_eq!(client.read(&mut byte).expect("reply"), 1, "proxy hung up");
+            head.push(byte[0]);
+        }
+        assert!(String::from_utf8_lossy(&head).contains(" 200"));
+
+        let name = ServerName::try_from(HOST).expect("name");
+        let mut tls = ClientConnection::new(probe_config(), name).expect("tls");
+        let mut stream = rustls::Stream::new(&mut tls, &mut client);
+        // Complete the handshake before going quiet, so the silence is measured on
+        // an established tunnel - which is the state a pooled connection sits in.
+        stream.flush().ok();
+
+        thread::sleep(IDLE);
+
+        stream
+            .write_all(
+                format!(
+                    "GET /v1internal:probe HTTP/1.1\r\nHost: {HOST}\r\nConnection: close\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .expect("the tunnel was closed under an idle client");
+        let mut buf = [0u8; 64];
+        let n = stream.read(&mut buf).expect("no answer after idling");
+        assert!(
+            buf[..n].starts_with(b"HTTP/"),
+            "not an HTTP answer: {:?}",
+            String::from_utf8_lossy(&buf[..n])
+        );
+        println!(
+            "tunnel survived {} s idle and still carried a request",
+            IDLE.as_secs()
+        );
+    }
+
+    #[test]
+    fn reads_the_connect_target() {
+        assert_eq!(
+            parse_connect(
+                "CONNECT jetski-webchannel.googleapis.com:443 HTTP/1.1\r\nHost: x\r\n\r\n"
+            ),
+            Some(("jetski-webchannel.googleapis.com".to_string(), 443))
+        );
+        assert_eq!(
+            parse_connect("connect example.com:8443 HTTP/1.1\r\n\r\n"),
+            Some(("example.com".to_string(), 8443))
+        );
+        assert_eq!(
+            parse_connect("CONNECT [::1]:443 HTTP/1.1\r\n\r\n"),
+            Some(("::1".to_string(), 443))
+        );
+    }
+
+    /// The bug the IDE actually hit. A client that opens a proxy socket and has
+    /// not spoken yet must be closed in silence: answering it puts a status line
+    /// where its CONNECT response belongs, and the client reports only "Proxy
+    /// connection ended before receiving CONNECT response".
+    #[test]
+    fn a_socket_that_says_nothing_is_closed_without_an_answer() {
+        use std::net::TcpListener;
+
+        fn ask(send: Option<&'static [u8]>) -> Request {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let addr = listener.local_addr().unwrap();
+            let writer = thread::spawn(move || {
+                let mut c = TcpStream::connect(addr).unwrap();
+                match send {
+                    Some(bytes) => {
+                        c.write_all(bytes).unwrap();
+                        // Held open so the read cannot end on the socket closing
+                        // instead of on the request being complete.
+                        thread::sleep(Duration::from_millis(200));
+                    }
+                    None => drop(c),
+                }
+            });
+            let (mut sock, _) = listener.accept().unwrap();
+            sock.set_read_timeout(Some(Duration::from_secs(5))).ok();
+            let got = read_connect(&mut sock);
+            writer.join().ok();
+            got
+        }
+
+        assert_eq!(ask(None), Request::Gone);
+        assert_eq!(
+            ask(Some(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")),
+            Request::Malformed
+        );
+        assert_eq!(
+            ask(Some(
+                b"CONNECT a.googleapis.com:443 HTTP/1.1\r\nHost: a\r\n\r\n"
+            )),
+            Request::Connect("a.googleapis.com".to_string(), 443)
+        );
+    }
+
+    /// Anything that is not a CONNECT is refused rather than guessed at.
+    #[test]
+    fn a_non_connect_request_is_refused() {
+        assert_eq!(parse_connect("GET / HTTP/1.1\r\n\r\n"), None);
+        assert_eq!(parse_connect("CONNECT nohost HTTP/1.1\r\n\r\n"), None);
+        assert_eq!(parse_connect("CONNECT :443 HTTP/1.1\r\n\r\n"), None);
+        assert_eq!(parse_connect(""), None);
+    }
+
+    #[test]
+    fn a_proxy_on_this_machine_or_the_lan_is_local_and_a_public_one_is_not() {
+        for h in [
+            "127.0.0.1",
+            "localhost",
+            "192.168.1.10",
+            "10.0.0.2",
+            "[::1]",
+            "mybox",
+        ] {
+            assert!(is_local_host(h), "{h}");
+        }
+        for h in ["proxy.example.com", "203.0.113.5", "8.8.8.8"] {
+            assert!(!is_local_host(h), "{h}");
+        }
+        // Not a gate host, or no loopback door: the name, always.
+        assert_eq!(connect_target("127.0.0.1", "example.com"), "example.com");
+        if !crate::loopback::active() {
+            assert_eq!(
+                connect_target("127.0.0.1", "daily-cloudcode-pa.googleapis.com"),
+                "daily-cloudcode-pa.googleapis.com"
+            );
+        }
+    }
+
+    #[test]
+    fn the_proxy_url_is_loopback() {
+        assert!(proxy_url().starts_with("http://127.0.0.1:"));
+    }
+
+    /// P26: a port another program listens on is left at once - no fifteen
+    /// seconds of retries for a holder that will not leave - and the proxy
+    /// takes the next one, which becomes the port everything names.
+    /// Windows only: on Linux the proxy never moves (`another_port_helps`).
+    #[cfg(windows)]
+    #[test]
+    fn a_held_port_moves_the_proxy_to_the_next_one_at_once() {
+        let holder = TcpListener::bind("127.0.0.1:0").unwrap();
+        let held = holder.local_addr().unwrap().port();
+        let free = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let started = Instant::now();
+        let got = bind_from(held, &[free]).expect("moved to the free port");
+        assert_eq!(got.local_addr().unwrap().port(), free);
+        assert_eq!(port(), free);
+        assert!(proxy_url().ends_with(&format!(":{free}")));
+        assert!(started.elapsed() < BIND_RETRY_WAIT, "retried a held port");
+    }
+
+    /// With nowhere to go the failure is reported, naming who holds the port.
+    #[test]
+    fn a_held_port_with_nowhere_to_go_says_who_holds_it() {
+        let holder = TcpListener::bind("127.0.0.1:0").unwrap();
+        let held = holder.local_addr().unwrap().port();
+        let b = bind_from(held, &[]).err().expect("nothing to move to");
+        assert_eq!(b.what, "proxy");
+        if cfg!(windows) {
+            assert_eq!(b.cause, "held");
+        }
+        assert!(b.addr.ends_with(&format!(":{held}")));
+    }
+}

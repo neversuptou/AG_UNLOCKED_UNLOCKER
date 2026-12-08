@@ -1,0 +1,78 @@
+[package]
+name = "ag_unlocker"
+version = "2.38.0"
+edition = "2021"
+description = "AI Unlocker"
+authors = ["Brent t.me/nova_txt"]
+
+[dependencies]
+obfstr = "0.4"
+sha2 = "0.10"
+hex = "0.4"
+regex = "1.10"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"] }
+webpki-roots = "1"
+# Decrypts the relay credential baked in by build.rs (owner build only; the
+# private src/relay.rs is the only user).
+aes-gcm = "0.10"
+# Clipboard access shared by the GUI and TUI. eframe already links arboard.
+# The app only needs text, so image features are left to eframe.
+arboard = { version = "3.6", default-features = false }
+# The one socket `TcpStream` cannot build: IP_UNICAST_IF has to be set before
+# `connect`, and std creates and connects in one call. Pins the relay's own
+# connections to the ISP link while a VPN holds the default route (`net.rs`),
+# the same way every UDP resolver query already is (I4). Small, no runtime.
+socket2 = { version = "0.6", features = ["all"] }
+# The terminal UI (`--tui`; on Linux also any start with no graphical session,
+# e.g. a server over SSH; on Windows also the fallback when no renderer opens a
+# window). Only the crossterm backend - no widgets beyond the core set.
+ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
+
+# The GUI. Immediate mode, pure Rust, one static exe with no runtime to install
+# (no WebView2, no GTK) - that is what makes it drop onto an arbitrary Windows
+# 10/11 machine and still start. `glow` (plain OpenGL) is compiled in beside
+# wgpu as the last renderer in the chain. See gui/renderer.rs.
+#
+# On Windows wgpu is built with **DirectX 12 only**. Its default set also has
+# Vulkan and GLES, and wgpu enumerates every compiled-in backend before it picks
+# one - so a machine with a broken Vulkan driver or a stale implicit layer (an
+# uninstalled overlay's registry entry) crashed inside vulkan-1.dll before a
+# window ever opened, whichever adapter would have been chosen. D3D12 and its
+# software rasteriser WARP ship with every Windows 10, so nothing else is needed.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Security_Isolation", "Win32_System_Threading", "Win32_System_RemoteDesktop", "Win32_System_Diagnostics_Debug", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Rpc", "Win32_NetworkManagement_WindowsFilteringPlatform"] }
+jsonc-parser = { version = "0.34", features = ["cst"] }
+eframe = { version = "0.36", default-features = false, features = ["accesskit", "default_fonts", "links", "wgpu_no_default_features", "glow"] }
+wgpu = { version = "30", default-features = false, features = ["std", "parking_lot", "wgsl", "dx12"] }
+
+[target.'cfg(not(windows))'.dependencies]
+# getifaddrs/if_nametoindex and the sockaddr layouts for `netif.rs` (interfaces
+# and the default route on Linux/macOS). Already in the tree through socket2.
+libc = "0.2"
+# Linux has no DirectX: wgpu's default Vulkan + GL, then glow.
+eframe = { version = "0.36", features = ["glow"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+arboard = { version = "3.6", default-features = false, features = ["wayland-data-control"] }
+
+[build-dependencies]
+winres = "0.1"
+# build.rs derives the per-release canary with the same formula as canary.rs.
+sha2 = "0.10"
+hex = "0.4"
+# Encrypt the relay credential into the binary with a random per-build key.
+aes-gcm = "0.10"
+getrandom = "0.2"
+
+[profile.release]
+opt-level = "z"
+# LTO on since 2.12.2_1. Switched from "fat" to "thin" on 2026-11-30 (warm
+# parallel 3-OS build 271.9s -> 115.0s, 2.36x faster; installer sizes +5.3% Win,
+# +8.2% Linux, +20.7% macOS). See D23 in kb/build-and-canary.md.
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = true
+

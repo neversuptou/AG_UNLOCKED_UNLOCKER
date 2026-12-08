@@ -1,0 +1,3016 @@
+﻿//! Paid gateway transport. Relay ports preserve each EU gateway's TLS identity via SNI.
+
+use std::collections::HashMap;
+use std::fs;
+use std::io::{self, Read, Write};
+use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
+use std::path::{Path, PathBuf};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use rustls::{ClientConfig, ClientConnection};
+use serde::{Deserialize, Serialize};
+
+const DEFAULT_NODES: [&str; 11] = [
+    "eu1-aiu.nova-app.eu",
+    "eu2-aiu.nova-app.eu",
+    "eu3-aiu.nova-app.eu",
+    "eu4-aiu.nova-app.eu",
+    "eu5-aiu.nova-app.eu",
+    "eu6-aiu.nova-app.eu",
+    "eu7-aiu.nova-app.eu",
+    "eu8-aiu.nova-app.eu",
+    "eu9-aiu.nova-app.eu",
+    "eu10-aiu.nova-app.eu",
+    "eu12-aiu.nova-app.eu",
+];
+const RELAY: &str = "ru1.relay-aiu.nova-app.eu";
+const DEFAULT_RELAYS: [&str; 1] = [RELAY];
+const ROUTE_DNS_NAME: &str = "_paid-gateways.nova-app.eu";
+const RELAY_DNS_NAME: &str = "_paid-relays.nova-app.eu";
+const ROUTE_RESOLVERS: [crate::doh::Endpoint; 2] = [
+    crate::doh::Endpoint {
+        host: "cloudflare-dns.com",
+        path: "/dns-query",
+        addrs: &["1.1.1.1", "1.0.0.1"],
+    },
+    crate::doh::Endpoint {
+        host: "dns.google",
+        path: "/dns-query",
+        addrs: &["8.8.8.8", "8.8.4.4"],
+    },
+];
+const PORTS: [u16; 2] = [443, 8443];
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+const IO_TIMEOUT: Duration = Duration::from_secs(8);
+// The gateway can retry Store calls (2 * 4 s + 250 ms) plus semaphore wait.
+const API_REPLY_TIMEOUT: Duration = Duration::from_secs(15);
+const STOREFRONT_CONNECT_HOST: &str = "nova.gratis";
+const STOREFRONT_CONNECT_PATH: &str = "/store/api/device/connect";
+// The gateway can retry each of two Store calls (2 * 4 s + 250 ms per
+// call), and the destination dial between them can take another 5 s.
+const TUNNEL_REPLY_TIMEOUT: Duration = Duration::from_secs(25);
+const ROUTE_DIR_READ_TIMEOUT: Duration = Duration::from_secs(4);
+const ROUTE_DIR_DEFAULT_TTL: Duration = Duration::from_secs(60);
+const ROUTE_DIR_FAIL_BACKOFF: Duration = Duration::from_secs(30);
+const ROUTE_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(3);
+const ROUTER_GRACE: Duration = Duration::from_millis(400);
+const DIRECT_RECHECK_INTERVAL: Duration = Duration::from_secs(300);
+const CODE_ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+pub const AUTHORIZATION_REQUIRED: &str = "Откройте Витрину, чтобы обновить авторизацию";
+
+pub enum DeviceError {
+    Unreachable,
+    Other(String),
+}
+
+impl From<String> for DeviceError {
+    fn from(message: String) -> Self {
+        Self::Other(message)
+    }
+}
+
+impl From<&str> for DeviceError {
+    fn from(message: &str) -> Self {
+        Self::Other(message.into())
+    }
+}
+
+impl From<DeviceError> for String {
+    fn from(error: DeviceError) -> Self {
+        match error {
+            DeviceError::Unreachable => connection_note(),
+            DeviceError::Other(message) => message,
+        }
+    }
+}
+
+pub fn connection_note() -> String {
+    let message = "Связь с серверами PAID не установлена. Вероятно, ваш провайдер или VPN мешают соединению.";
+    match std::env::current_exe() {
+        Ok(exe) => format!(
+            "{message} Отключите VPN или добавьте в его исключения эту программу:\n{}",
+            exe.display()
+        ),
+        Err(error) => format!(
+            "{message} Отключите VPN. Не удалось определить путь к программе: {error}"
+        ),
+    }
+}
+
+static CONN_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+pub fn next_conn_id() -> String {
+    let mut bytes = [0u8; 6];
+    if rustls::crypto::ring::default_provider()
+        .secure_random
+        .fill(&mut bytes)
+        .is_ok()
+    {
+        return hex::encode(bytes);
+    }
+    let n = CONN_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("c{n:011x}")
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Device {
+    pub code: String,
+    proof: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LicenseReason {
+    DeviceLimit,
+    Expired,
+    Revoked,
+    AuthorizationRequired,
+    #[serde(other)]
+    Unknown,
+}
+
+impl LicenseReason {
+    pub fn user_message(self) -> Option<&'static str> {
+        match self {
+            Self::DeviceLimit => Some(
+                "Все слоты лицензии заняты. Отключите одно из устройств в Витрине или добавьте слот.",
+            ),
+            Self::Expired => Some(
+                "Срок действия вашей лицензии PAID закончился. Вы можете продлить её действие на любое число устройств.",
+            ),
+            Self::Revoked => Some(
+                "Лицензия PAID отозвана. Проверьте статус заказа в личном кабинете Витрины.",
+            ),
+            Self::AuthorizationRequired => Some(AUTHORIZATION_REQUIRED),
+            Self::Unknown => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct DeviceUsage {
+    pub active_devices: u8,
+    pub device_capacity: u8,
+    pub primary_device: bool,
+}
+
+#[derive(Deserialize)]
+pub struct ConnectCode {
+    pub code: String,
+    pub expires_at: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+pub struct License {
+    pub eligible: bool,
+    #[serde(default)]
+    pub started: bool,
+    pub expires_at: Option<u64>,
+    pub reason: Option<LicenseReason>,
+    pub device_usage: Option<DeviceUsage>,
+}
+
+impl License {
+    fn from_reply(reply: serde_json::Value) -> Result<Self, String> {
+        let mut license: Self =
+            serde_json::from_value(reply).map_err(|_| "Витрина вернула неизвестный статус")?;
+        license.reason = license.reason.filter(|r| *r != LicenseReason::Unknown);
+        Ok(license)
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LicenseCache {
+    pub device_code: String,
+    pub checked_at: u64,
+    pub eligible: bool,
+    pub started: bool,
+    pub expires_at: Option<u64>,
+    #[serde(default)]
+    pub reason: Option<LicenseReason>,
+    #[serde(default)]
+    pub device_usage: Option<DeviceUsage>,
+}
+
+impl LicenseCache {
+    pub fn license(&self) -> License {
+        License {
+            eligible: self.eligible,
+            started: self.started,
+            expires_at: self.expires_at,
+            reason: self.reason,
+            device_usage: self.device_usage,
+        }
+    }
+}
+
+fn license_cache_path() -> PathBuf {
+    crate::dns_forwarder::log_dir().join("paid-license-cache.json")
+}
+
+pub fn has_saved_license() -> bool {
+    license_cache_path().is_file()
+}
+
+pub fn load_license_cache(device_code: &str) -> Option<LicenseCache> {
+    load_license_cache_from(&license_cache_path(), device_code)
+}
+
+fn load_license_cache_from(path: &std::path::Path, device_code: &str) -> Option<LicenseCache> {
+    let data = fs::read(path).ok()?;
+    let cache: LicenseCache = serde_json::from_slice(&data).ok()?;
+    (cache.device_code == device_code).then_some(cache)
+}
+
+pub fn save_license_cache(cache: &LicenseCache) -> Result<(), String> {
+    save_license_cache_to(&license_cache_path(), cache)
+}
+
+fn save_license_cache_to(path: &std::path::Path, cache: &LicenseCache) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|err| err.to_string())?;
+    }
+    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+    let body = serde_json::to_vec(cache).map_err(|err| err.to_string())?;
+    fs::write(&tmp, body).map_err(|err| err.to_string())?;
+    if let Err(err) = fs::rename(&tmp, path) {
+        fs::remove_file(&tmp).ok();
+        return Err(err.to_string());
+    }
+    Ok(())
+}
+
+/// Formats a Unix timestamp in Moscow time (UTC+3, fixed offset) as `DD.MM.YYYY HH:MM МСК`.
+pub fn format_moscow_expiry(unix_secs: u64) -> String {
+    let msk = unix_secs.saturating_add(3 * 3600);
+    let days = (msk / 86_400) as i64;
+    let day_secs = msk % 86_400;
+    let hour = day_secs / 3600;
+    let minute = (day_secs % 3600) / 60;
+    // Howard Hinnant's civil-from-days algorithm.
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if month <= 2 { 1 } else { 0 };
+    format!("{day:02}.{month:02}.{year:04} {hour:02}:{minute:02} МСК")
+}
+
+impl Device {
+    fn generate() -> Result<Self, String> {
+        let mut bytes = [0; 44];
+        rustls::crypto::ring::default_provider()
+            .secure_random
+            .fill(&mut bytes)
+            .map_err(|_| "Не удалось создать код устройства")?;
+        let code = bytes[..12]
+            .iter()
+            .map(|byte| CODE_ALPHABET[usize::from(byte & 31)] as char)
+            .collect();
+        Ok(Self {
+            code,
+            proof: hex::encode(&bytes[12..]),
+        })
+    }
+
+    fn path() -> PathBuf {
+        crate::dns_forwarder::log_dir().join("paid-device.json")
+    }
+
+    pub fn exists() -> bool {
+        Self::path().try_exists().unwrap_or(true)
+    }
+
+    pub fn load() -> Result<Self, String> {
+        Self::load_from(&Self::path())
+    }
+
+    fn load_from(path: &Path) -> Result<Self, String> {
+        let data = fs::read(path).map_err(|err| format!("Не найден код устройства: {err}"))?;
+        let device: Self = serde_json::from_slice(&data).map_err(|err| err.to_string())?;
+        if device.code.len() != 12
+            || !device
+                .code
+                .bytes()
+                .all(|byte| CODE_ALPHABET.contains(&byte))
+            || device.proof.len() != 64
+            || !device
+                .proof
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        {
+            return Err("Сохранённый код устройства повреждён".into());
+        }
+        Ok(device)
+    }
+
+    pub fn load_or_create() -> Result<Self, String> {
+        Self::load_or_create_at(&Self::path())
+    }
+
+    fn load_or_create_at(path: &Path) -> Result<Self, String> {
+        if path.try_exists().map_err(|err| err.to_string())? {
+            return Self::load_from(path);
+        }
+        let device = Self::generate()?;
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|err| err.to_string())?;
+        }
+        let scratch = path.with_extension(format!("{}.tmp", std::process::id()));
+        let data = serde_json::to_vec(&device).map_err(|err| err.to_string())?;
+        fs::write(&scratch, data).map_err(|err| err.to_string())?;
+        if let Err(error) = fs::hard_link(&scratch, path) {
+            fs::remove_file(scratch).map_err(|cleanup| format!("{error}; {cleanup}"))?;
+            if error.kind() == io::ErrorKind::AlreadyExists {
+                return Self::load_from(path);
+            }
+            return Err(error.to_string());
+        }
+        fs::remove_file(scratch).map_err(|err| err.to_string())?;
+        Ok(device)
+    }
+
+    pub fn register(&self) -> Result<(), DeviceError> {
+        self.api("register").map(|_| ())
+    }
+
+    pub fn check(&self) -> Result<License, DeviceError> {
+        License::from_reply(self.api("status")?).map_err(DeviceError::from)
+    }
+
+    fn api(&self, action: &str) -> Result<serde_json::Value, DeviceError> {
+        let conn_id = next_conn_id();
+        let body = serde_json::to_vec(self).map_err(|err| err.to_string())?;
+        let mut request = format!(
+            "POST /v1/device/{action} HTTP/1.1\r\nHost: {}\r\n\
+            X-AIU-Conn-Id: {conn_id}\r\n\
+            Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            DEFAULT_NODES[0],
+            body.len()
+        )
+        .into_bytes();
+        request.extend(body);
+        let mut reply = request_gateway(&request, API_REPLY_TIMEOUT)
+            .map_err(|_| DeviceError::Unreachable)?;
+        let length = reply.length.ok_or("Шлюз не указал размер ответа")?;
+        if length > 8192 {
+            return Err("Слишком большой ответ шлюза".into());
+        }
+        let mut data = vec![0; length];
+        reply
+            .stream()
+            .read_exact(&mut data)
+            .map_err(|_| DeviceError::Unreachable)?;
+        let data: serde_json::Value =
+            serde_json::from_slice(&data).map_err(|err| err.to_string())?;
+        if reply.status == 200 {
+            Ok(data)
+        } else if action == "status" && reply.status == 403 {
+            Ok(serde_json::json!({"eligible": false, "reason": "authorization_required"}))
+        } else {
+            Err(data["error"]
+                .as_str()
+                .unwrap_or("Шлюз отклонил запрос")
+                .into())
+        }
+    }
+
+    pub fn connect_with_pin(&self, raw_pin: &str) -> Result<License, DeviceError> {
+        let pin = normalize_connect_pin(raw_pin)?;
+        let raw = Self::storefront_connect_request(serde_json::json!({
+            "pin": pin,
+            "code": self.code,
+            "proof": self.proof,
+        }))?;
+        parse_connect_http_response(&raw).map_err(DeviceError::from)
+    }
+
+    pub fn issue_connect_code(&self) -> Result<ConnectCode, DeviceError> {
+        let raw = Self::storefront_connect_request(serde_json::json!({
+            "action": "issue",
+            "code": self.code,
+            "proof": self.proof,
+        }))?;
+        let (status, data) = parse_storefront_http_response(&raw)?;
+        if status != 200 {
+            return Err(data["error"]
+                .as_str()
+                .unwrap_or("Не удалось получить код подключения")
+                .into());
+        }
+        let pin: ConnectCode = serde_json::from_value(data)
+            .map_err(|_| "Витрина вернула некорректный код подключения")?;
+        if pin.code.len() != 8 || !pin.code.bytes().all(|b| b.is_ascii_digit()) {
+            return Err("Витрина вернула некорректный код подключения".into());
+        }
+        Ok(pin)
+    }
+
+    fn storefront_connect_request(payload: serde_json::Value) -> Result<Vec<u8>, DeviceError> {
+        let mut addrs = (STOREFRONT_CONNECT_HOST, 443)
+            .to_socket_addrs()
+            .map_err(|_| DeviceError::Unreachable)?;
+        let stream = addrs
+            .find_map(|addr| TcpStream::connect_timeout(&addr, Duration::from_secs(10)).ok())
+            .ok_or(DeviceError::Unreachable)?;
+        stream
+            .set_read_timeout(Some(API_REPLY_TIMEOUT))
+            .map_err(|err| err.to_string())?;
+        stream
+            .set_write_timeout(Some(API_REPLY_TIMEOUT))
+            .map_err(|err| err.to_string())?;
+
+        let server_name = rustls::pki_types::ServerName::try_from(STOREFRONT_CONNECT_HOST)
+            .map_err(|err| err.to_string())?;
+        let conn = ClientConnection::new(tls_config(), server_name).map_err(|err| err.to_string())?;
+        let mut tls = rustls::StreamOwned::new(conn, stream);
+
+        let body = serde_json::to_vec(&payload).map_err(|err| err.to_string())?;
+        let req = format!(
+            "POST {STOREFRONT_CONNECT_PATH} HTTP/1.1\r\nHost: {STOREFRONT_CONNECT_HOST}\r\n\
+                 Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        tls.write_all(req.as_bytes())
+            .and_then(|()| tls.write_all(&body))
+            .and_then(|()| tls.flush())
+            .map_err(|_| DeviceError::Unreachable)?;
+
+        let mut raw = Vec::with_capacity(4096);
+        let mut buf = [0u8; 2048];
+        loop {
+            match tls.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if raw.len() + n > 16 * 1024 {
+                        return Err("Слишком большой ответ Витрины".into());
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                }
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset
+                    ) && !raw.is_empty() =>
+                {
+                    break;
+                }
+                Err(_) => return Err(DeviceError::Unreachable),
+            }
+        }
+        if raw.is_empty() {
+            return Err(DeviceError::Unreachable);
+        }
+        Ok(raw)
+    }
+}
+
+pub fn normalize_connect_pin(raw: &str) -> Result<String, String> {
+    let digits: String = raw
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != '-')
+        .collect();
+    if digits.len() == 8 && digits.bytes().all(|b| b.is_ascii_digit()) {
+        Ok(digits)
+    } else {
+        Err("Код не найден, проверьте корректность (8 цифр)".into())
+    }
+}
+
+fn decode_chunked_body(mut src: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    loop {
+        let Some(pos) = src.windows(2).position(|w| w == b"\r\n") else {
+            return Err("Некорректный chunked-ответ Витрины".into());
+        };
+        let len_line = std::str::from_utf8(&src[..pos])
+            .map_err(|_| "Некорректный chunked-ответ Витрины".to_string())?
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim();
+        let size = usize::from_str_radix(len_line, 16)
+            .map_err(|_| "Некорректный chunked-ответ Витрины".to_string())?;
+        src = &src[pos + 2..];
+        if size == 0 {
+            return Ok(out);
+        }
+        if src.len() < size + 2 {
+            return Err("Неполный ответ Витрины".into());
+        }
+        out.extend_from_slice(&src[..size]);
+        src = &src[size + 2..];
+    }
+}
+
+fn parse_storefront_http_response(raw: &[u8]) -> Result<(u16, serde_json::Value), String> {
+    let Some(split) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return Err("Витрина вернула неполный HTTP-ответ".into());
+    };
+    let head = std::str::from_utf8(&raw[..split])
+        .map_err(|_| "Некорректный заголовок ответа Витрины".to_string())?;
+    let mut lines = head.split("\r\n");
+    let status_line = lines.next().unwrap_or("");
+    let status: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .ok_or("Витрина вернула неизвестный статус")?;
+    let chunked = lines.any(|line| {
+        line.split_once(':').is_some_and(|(k, v)| {
+            k.trim().eq_ignore_ascii_case("transfer-encoding")
+                && v.to_ascii_lowercase().contains("chunked")
+        })
+    });
+    let raw_body = &raw[split + 4..];
+    let body = if chunked {
+        decode_chunked_body(raw_body)?
+    } else {
+        raw_body.to_vec()
+    };
+    let data: serde_json::Value = serde_json::from_slice(&body)
+        .map_err(|_| format!("Витрина вернула некорректный ответ ({status})"))?;
+    Ok((status, data))
+}
+
+fn parse_connect_http_response(raw: &[u8]) -> Result<License, String> {
+    let (status, data) = parse_storefront_http_response(raw)?;
+    if status == 200 {
+        License::from_reply(data)
+    } else if status == 400 || status == 404 {
+        Err("Код не найден, проверьте корректность (8 цифр)".into())
+    } else {
+        Err(data["error"]
+            .as_str()
+            .unwrap_or("Не удалось подключить устройство")
+            .into())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PaidGroup {
+    Antigravity,
+    Claude,
+    Codex,
+    Gemini,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PaidApp {
+    AntigravityDesktop,
+    AntigravityIde,
+    AntigravityCli,
+    AntigravityVscode,
+    ClaudeCode,
+    ClaudeDesktop,
+    CodexCli,
+    ChatGptDesktop,
+    GeminiDesktop,
+}
+
+impl PaidApp {
+    pub const ALL: [Self; 9] = [
+        Self::AntigravityDesktop,
+        Self::AntigravityIde,
+        Self::AntigravityCli,
+        Self::AntigravityVscode,
+        Self::ClaudeCode,
+        Self::ClaudeDesktop,
+        Self::CodexCli,
+        Self::ChatGptDesktop,
+        Self::GeminiDesktop,
+    ];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::AntigravityDesktop => "antigravity-desktop",
+            Self::AntigravityIde => "antigravity-ide",
+            Self::AntigravityCli => "antigravity-cli",
+            Self::AntigravityVscode => "antigravity-vscode",
+            Self::ClaudeCode => "claude-code",
+            Self::ClaudeDesktop => "claude-desktop",
+            Self::CodexCli => "codex-cli",
+            Self::ChatGptDesktop => "chatgpt-desktop",
+            Self::GeminiDesktop => "gemini-desktop",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        match id.trim() {
+            "antigravity-desktop" => Some(Self::AntigravityDesktop),
+            "antigravity-ide" => Some(Self::AntigravityIde),
+            "antigravity-cli" => Some(Self::AntigravityCli),
+            "antigravity-vscode" => Some(Self::AntigravityVscode),
+            "claude-code" => Some(Self::ClaudeCode),
+            "claude-desktop" => Some(Self::ClaudeDesktop),
+            "codex-cli" => Some(Self::CodexCli),
+            "chatgpt-desktop" => Some(Self::ChatGptDesktop),
+            "gemini-desktop" => Some(Self::GeminiDesktop),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::AntigravityDesktop => "Antigravity 2.0",
+            Self::AntigravityIde => "Antigravity IDE",
+            Self::AntigravityCli => "Antigravity CLI",
+            Self::AntigravityVscode => "Antigravity для VS Code",
+            Self::ClaudeCode => "Claude Code",
+            Self::ClaudeDesktop => "Claude Desktop",
+            Self::CodexCli => "Codex CLI",
+            Self::ChatGptDesktop => "ChatGPT Desktop",
+            Self::GeminiDesktop => "Gemini",
+        }
+    }
+
+    pub fn group(self) -> PaidGroup {
+        match self {
+            Self::AntigravityDesktop
+            | Self::AntigravityIde
+            | Self::AntigravityCli
+            | Self::AntigravityVscode => PaidGroup::Antigravity,
+            Self::ClaudeCode | Self::ClaudeDesktop => PaidGroup::Claude,
+            Self::CodexCli | Self::ChatGptDesktop => PaidGroup::Codex,
+            Self::GeminiDesktop => PaidGroup::Gemini,
+        }
+    }
+
+    pub fn is_antigravity(self) -> bool {
+        self.group() == PaidGroup::Antigravity
+    }
+
+    pub fn supports_free(self) -> bool {
+        self.is_antigravity() || self == Self::GeminiDesktop
+    }
+
+    pub fn paid_implemented(self) -> bool {
+        matches!(
+            self,
+            Self::AntigravityDesktop
+                | Self::AntigravityIde
+                | Self::AntigravityCli
+                | Self::AntigravityVscode
+                | Self::ClaudeCode
+                | Self::ClaudeDesktop
+                | Self::CodexCli
+                | Self::ChatGptDesktop
+                | Self::GeminiDesktop
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PaidAppStatus {
+    pub app: PaidApp,
+    pub found: bool,
+    pub path_hint: Option<String>,
+    pub active: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+struct MarkerV2 {
+    #[serde(default = "marker_version")]
+    version: u32,
+    #[serde(default)]
+    apps: Vec<String>,
+}
+
+fn marker_version() -> u32 {
+    2
+}
+
+pub fn marker() -> PathBuf {
+    crate::dns_forwarder::log_dir().join("paid-proxy-enabled")
+}
+
+pub fn ide_marker() -> PathBuf {
+    crate::dns_forwarder::log_dir().join("paid-ide-enabled")
+}
+
+pub fn parse_marker(text: &str) -> Vec<PaidApp> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    if trimmed == "ide-bootstrap-v1" {
+        return vec![PaidApp::AntigravityIde];
+    }
+    let Ok(parsed) = serde_json::from_str::<MarkerV2>(trimmed) else {
+        return Vec::new();
+    };
+    let mut apps = Vec::new();
+    for id in parsed.apps {
+        if let Some(app) = PaidApp::from_id(&id) {
+            if !apps.contains(&app) {
+                apps.push(app);
+            }
+        }
+    }
+    apps
+}
+
+pub fn format_marker(apps: &[PaidApp]) -> Result<String, String> {
+    let mut ids = Vec::new();
+    for &app in apps {
+        let id = app.id().to_string();
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    serde_json::to_string_pretty(&MarkerV2 {
+        version: 2,
+        apps: ids,
+    })
+    .map_err(|err| err.to_string())
+}
+
+pub fn active_apps() -> Vec<PaidApp> {
+    if !cfg!(windows) || cfg!(test) {
+        return Vec::new();
+    }
+    match fs::read_to_string(marker()) {
+        Ok(text) => parse_marker(&text),
+        Err(_) => Vec::new(),
+    }
+}
+
+pub fn is_app_active(app: PaidApp) -> bool {
+    active_apps().contains(&app)
+}
+
+pub fn antigravity_enabled() -> bool {
+    cfg!(windows) && active_apps().iter().any(|app| app.is_antigravity())
+}
+
+pub fn antigravity_env_paid() -> bool {
+    cfg!(windows)
+        && active_apps().iter().any(|app| {
+            matches!(
+                app,
+                PaidApp::AntigravityDesktop | PaidApp::AntigravityCli | PaidApp::AntigravityVscode
+            )
+        })
+}
+
+pub fn enabled() -> bool {
+    cfg!(windows) && !active_apps().is_empty()
+}
+
+fn tls_config() -> Arc<ClientConfig> {
+    static CONFIG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
+    CONFIG
+        .get_or_init(|| {
+            let roots = rustls::RootCertStore {
+                roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+            };
+            let mut config = ClientConfig::builder()
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+            config.alpn_protocols.push(b"http/1.1".to_vec());
+            Arc::new(config)
+        })
+        .clone()
+}
+
+struct Reply {
+    tls: ClientConnection,
+    socket: TcpStream,
+    status: u16,
+    length: Option<usize>,
+    conn_id: Option<String>,
+    route: String,
+}
+
+impl Reply {
+    fn stream(&mut self) -> rustls::Stream<'_, ClientConnection, TcpStream> {
+        rustls::Stream::new(&mut self.tls, &mut self.socket)
+    }
+
+    fn read_error_body(&mut self) -> Option<serde_json::Value> {
+        let want = self.length.unwrap_or(2048).min(4096);
+        if want == 0 {
+            return None;
+        }
+        let mut buf = vec![0u8; want];
+        let has_length = self.length.is_some();
+        let mut stream = self.stream();
+        if has_length {
+            stream.read_exact(&mut buf).ok()?;
+            return serde_json::from_slice(&buf).ok();
+        }
+        let mut total = 0;
+        while total < want {
+            match stream.read(&mut buf[total..]) {
+                Ok(0) => break,
+                Ok(n) => total += n,
+                Err(_) => break,
+            }
+        }
+        serde_json::from_slice(&buf[..total]).ok()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RouteHop {
+    connect_host: String,
+    tls_sni: String,
+    port: u16,
+    via_relay: bool,
+}
+
+impl RouteHop {
+    fn direct(host: &str, port: u16) -> Self {
+        Self {
+            connect_host: host.to_string(),
+            tls_sni: host.to_string(),
+            port,
+            via_relay: false,
+        }
+    }
+
+    fn relay_via(relay: &str, sni: &str, port: u16) -> Self {
+        Self {
+            connect_host: relay.to_string(),
+            tls_sni: sni.to_string(),
+            port,
+            via_relay: true,
+        }
+    }
+
+    fn label(&self) -> String {
+        if self.via_relay {
+            format!("{}:{}->{}", self.connect_host, self.port, self.tls_sni)
+        } else {
+            format!("{}:{}", self.connect_host, self.port)
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct PinnedRoute {
+    host: String,
+}
+
+struct RouteState {
+    pinned: Option<String>,
+    pinned_via_relay: bool,
+    direct_recheck_at: Option<Instant>,
+    cached_nodes: Vec<String>,
+    cached_relays: Vec<String>,
+    cache_expires_at: Option<Instant>,
+}
+
+fn is_valid_relay_host(raw: &str) -> bool {
+    let host = raw.trim();
+    !host.is_empty()
+        && host.len() <= 253
+        && host.ends_with(".relay-aiu.nova-app.eu")
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'-'))
+        && !host.starts_with('.')
+        && !host.contains("..")
+}
+
+fn is_valid_gateway_host(raw: &str) -> bool {
+    let host = raw.trim();
+    !host.is_empty()
+        && host.len() <= 253
+        && host != RELAY
+        && !host.ends_with(".relay-aiu.nova-app.eu")
+        && host.ends_with(".nova-app.eu")
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'-'))
+        && !host.starts_with('.')
+        && !host.contains("..")
+}
+
+fn pinned_route_path() -> PathBuf {
+    crate::dns_forwarder::log_dir().join("paid-route.json")
+}
+
+fn load_pinned_route_from(path: &Path) -> Option<String> {
+    let data = fs::read(path).ok()?;
+    let parsed: PinnedRoute = serde_json::from_slice(&data).ok()?;
+    is_valid_gateway_host(&parsed.host).then_some(parsed.host)
+}
+
+fn save_pinned_route_to(path: &Path, host: &str) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|err| err.to_string())?;
+    }
+    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+    let body = serde_json::to_vec(&PinnedRoute {
+        host: host.to_string(),
+    })
+    .map_err(|err| err.to_string())?;
+    fs::write(&tmp, body).map_err(|err| err.to_string())?;
+    if let Err(err) = fs::rename(&tmp, path) {
+        fs::remove_file(&tmp).ok();
+        return Err(err.to_string());
+    }
+    Ok(())
+}
+
+fn route_state() -> &'static Mutex<RouteState> {
+    static STATE: OnceLock<Mutex<RouteState>> = OnceLock::new();
+    STATE.get_or_init(|| {
+        let pinned = if cfg!(test) {
+            None
+        } else {
+            load_pinned_route_from(&pinned_route_path())
+        };
+        Mutex::new(RouteState {
+            pinned,
+            pinned_via_relay: false,
+            direct_recheck_at: None,
+            cached_nodes: DEFAULT_NODES.iter().map(|s| (*s).to_string()).collect(),
+            cached_relays: DEFAULT_RELAYS.iter().map(|s| (*s).to_string()).collect(),
+            cache_expires_at: None,
+        })
+    })
+}
+
+type RouteDirectory = (Vec<String>, Duration);
+
+fn with_default_nodes(mut nodes: Vec<String>) -> Vec<String> {
+    for &fallback in &DEFAULT_NODES {
+        if !nodes.iter().any(|host| host == fallback) {
+            nodes.push(fallback.to_string());
+        }
+    }
+    nodes
+}
+
+fn with_default_relays(mut relays: Vec<String>) -> Vec<String> {
+    for &fallback in &DEFAULT_RELAYS {
+        if !relays.iter().any(|host| host == fallback) {
+            relays.push(fallback.to_string());
+        }
+    }
+    relays
+}
+
+fn parse_routes_json_with_relays(bytes: &[u8]) -> Option<(Vec<String>, Vec<String>, Duration)> {
+    let val: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    if val.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+        return None;
+    }
+    let arr = val.get("nodes")?.as_array()?;
+    let mut healthy = Vec::new();
+    let mut degraded = Vec::new();
+    for item in arr {
+        let Some(host) = item.get("host").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        if !is_valid_gateway_host(host)
+            || healthy.iter().any(|h| h == host)
+            || degraded.iter().any(|h| h == host)
+        {
+            continue;
+        }
+        if item.get("healthy").and_then(|v| v.as_bool()).unwrap_or(false) {
+            healthy.push(host.to_string());
+        } else {
+            degraded.push(host.to_string());
+        }
+    }
+    healthy.extend(degraded);
+    if healthy.is_empty() {
+        return None;
+    }
+    let mut relays = Vec::new();
+    if let Some(host) = val.pointer("/relay/host").and_then(|v| v.as_str()) {
+        if is_valid_relay_host(host) && !relays.iter().any(|h| h == host) {
+            relays.push(host.to_string());
+        }
+    }
+    if let Some(items) = val.get("relays").and_then(|v| v.as_array()) {
+        for item in items {
+            let host = item
+                .as_str()
+                .or_else(|| item.get("host").and_then(|v| v.as_str()));
+            if let Some(host) = host {
+                if is_valid_relay_host(host) && !relays.iter().any(|h| h == host) {
+                    relays.push(host.to_string());
+                }
+            }
+        }
+    }
+    let ttl_secs = val
+        .get("ttl_s")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(ROUTE_DIR_DEFAULT_TTL.as_secs())
+        .clamp(30, 300);
+    Some((
+        with_default_nodes(healthy),
+        with_default_relays(relays),
+        Duration::from_secs(ttl_secs),
+    ))
+}
+
+#[cfg(test)]
+fn parse_routes_json(bytes: &[u8]) -> Option<RouteDirectory> {
+    let (nodes, _, ttl) = parse_routes_json_with_relays(bytes)?;
+    Some((nodes, ttl))
+}
+
+fn order_resolved_ips(addrs: impl IntoIterator<Item = SocketAddr>) -> Vec<IpAddr> {
+    let mut v4 = Vec::new();
+    let mut v6 = Vec::new();
+    for addr in addrs {
+        let ip = addr.ip();
+        if ip.is_unspecified() {
+            continue;
+        }
+        match ip {
+            IpAddr::V4(_) if !v4.contains(&ip) => v4.push(ip),
+            IpAddr::V6(_) if !v6.contains(&ip) => v6.push(ip),
+            _ => {}
+        }
+    }
+    v4.extend(v6);
+    v4.truncate(4);
+    v4
+}
+
+fn parse_dns_routes(query: &[u8], reply: &[u8]) -> Option<RouteDirectory> {
+    let mut nodes = Vec::new();
+    let mut ttl = 300;
+    for (host, record_ttl) in crate::dns_client::answer_txt(query, reply)? {
+        let Some(stem) = host.strip_suffix("-aiu.nova-app.eu") else {
+            continue;
+        };
+        let split = stem.bytes().position(|b| b.is_ascii_digit());
+        let valid_stem = split.is_some_and(|idx| {
+            idx > 0
+                && stem[..idx].bytes().all(|b| b.is_ascii_lowercase())
+                && !stem[idx..].starts_with('0')
+                && stem[idx..].bytes().all(|b| b.is_ascii_digit())
+        });
+        if !valid_stem || !is_valid_gateway_host(host) || nodes.iter().any(|node| node == host) {
+            continue;
+        }
+        if nodes.len() == 64 {
+            return None;
+        }
+        ttl = ttl.min(record_ttl);
+        nodes.push(host.to_string());
+    }
+    if nodes.is_empty() {
+        return None;
+    }
+    Some((nodes, Duration::from_secs(u64::from(ttl.clamp(30, 300)))))
+}
+
+fn parse_dns_relays(query: &[u8], reply: &[u8]) -> Option<Vec<String>> {
+    let mut relays = Vec::new();
+    for (host, _) in crate::dns_client::answer_txt(query, reply)? {
+        if is_valid_relay_host(host) && !relays.iter().any(|r| r == host) {
+            relays.push(host.to_string());
+        }
+        if relays.len() == 16 {
+            break;
+        }
+    }
+    (!relays.is_empty()).then_some(relays)
+}
+
+fn query_dns_txt<T: Send + 'static>(
+    name: &str,
+    parser: impl Fn(&[u8], &[u8]) -> Option<T> + Send + Sync + 'static,
+) -> Option<T> {
+    let mut query = crate::dns_client::build_query_for_type(name, 0, 16);
+    query[11] = 1; // EDNS OPT record for a directory larger than 512 bytes.
+    query.extend_from_slice(&[0, 0, 41, 16, 0, 0, 0, 0, 0, 0, 0]);
+    let parser = Arc::new(parser);
+    let (send, receive) = mpsc::channel();
+    for endpoint in &ROUTE_RESOLVERS {
+        let (send, query, parser) = (send.clone(), query.clone(), Arc::clone(&parser));
+        std::thread::spawn(move || {
+            let result = crate::doh::query(endpoint, &query, ROUTE_DISCOVERY_TIMEOUT)
+                .ok()
+                .and_then(|reply| parser(&query, &reply));
+            let _ = send.send(result);
+        });
+    }
+    drop(send);
+    receive.into_iter().flatten().next()
+}
+
+fn fetch_routes_from_dns() -> Option<RouteDirectory> {
+    query_dns_txt(ROUTE_DNS_NAME, parse_dns_routes)
+}
+
+fn fetch_relays_from_dns() -> Option<Vec<String>> {
+    query_dns_txt(RELAY_DNS_NAME, parse_dns_relays)
+}
+
+fn discover_routes(
+    router: impl FnOnce() -> Option<RouteDirectory> + Send + 'static,
+    dns: impl FnOnce() -> Option<RouteDirectory> + Send + 'static,
+) -> Option<RouteDirectory> {
+    let (send, receive) = mpsc::channel();
+    let send_router = send.clone();
+    std::thread::spawn(move || {
+        let _ = send_router.send((true, router()));
+    });
+    std::thread::spawn(move || {
+        let _ = send.send((false, dns()));
+    });
+    let deadline = Instant::now() + ROUTE_DISCOVERY_TIMEOUT;
+    match receive.recv_timeout(ROUTE_DISCOVERY_TIMEOUT).ok()? {
+        (is_router, Some(first)) => {
+            let wait = deadline.saturating_duration_since(Instant::now()).min(ROUTER_GRACE);
+            let Some(second) = receive.recv_timeout(wait).ok().and_then(|(_, result)| result) else {
+                return Some(first);
+            };
+            let ((mut ranked, router_ttl), (fallback, dns_ttl)) =
+                if is_router { (first, second) } else { (second, first) };
+            for host in fallback {
+                if !ranked.contains(&host) {
+                    ranked.push(host);
+                }
+            }
+            Some((ranked, router_ttl.min(dns_ttl)))
+        }
+        (_, None) => receive.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .ok()
+            .and_then(|(_, directory)| directory),
+    }
+}
+
+fn fetch_routes_from_router() -> Option<(Vec<String>, Vec<String>, Duration)> {
+    let relays = route_state()
+        .lock()
+        .ok()
+        .map(|s| s.cached_relays.clone())
+        .filter(|r| !r.is_empty())
+        .unwrap_or_else(|| DEFAULT_RELAYS.iter().map(|s| (*s).to_string()).collect());
+    for relay in relays {
+        let req = format!("GET /v1/routes HTTP/1.1\r\nHost: {relay}\r\nConnection: close\r\n\r\n");
+        for port in PORTS {
+            let Ok(addrs) = (relay.as_str(), port).to_socket_addrs() else {
+                continue;
+            };
+            for ip in order_resolved_ips(addrs) {
+                let Ok(mut reply) = request_at(
+                    SocketAddr::new(ip, port),
+                    &format!("{relay}:{port}"),
+                    &relay,
+                    req.as_bytes(),
+                    ROUTE_DIR_READ_TIMEOUT,
+                ) else {
+                    continue;
+                };
+                if reply.status != 200 {
+                    continue;
+                }
+                let want = reply.length.unwrap_or(16384).min(16384);
+                if want == 0 {
+                    continue;
+                }
+                let mut buf = vec![0u8; want];
+                let has_len = reply.length.is_some();
+                let mut total = 0usize;
+                {
+                    let mut stream = reply.stream();
+                    if has_len {
+                        if stream.read_exact(&mut buf).is_err() {
+                            continue;
+                        }
+                        total = want;
+                    } else {
+                        while total < want {
+                            match stream.read(&mut buf[total..]) {
+                                Ok(0) => break,
+                                Ok(n) => total += n,
+                                Err(_) => break,
+                            }
+                        }
+                    }
+                }
+                if let Some(parsed) = parse_routes_json_with_relays(&buf[..total]) {
+                    return Some(parsed);
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+fn build_route_plan(
+    pinned: Option<&str>,
+    pinned_via_relay: bool,
+    recheck_direct: bool,
+    ordered_nodes: &[String],
+) -> Vec<RouteHop> {
+    build_route_plan_with_relays(pinned, pinned_via_relay, recheck_direct, ordered_nodes, &[])
+}
+
+fn build_route_plan_with_relays(
+    pinned: Option<&str>,
+    pinned_via_relay: bool,
+    recheck_direct: bool,
+    ordered_nodes: &[String],
+    ordered_relays: &[String],
+) -> Vec<RouteHop> {
+    let mut nodes: Vec<String> = Vec::new();
+    for host in ordered_nodes {
+        if is_valid_gateway_host(host) && !nodes.iter().any(|h| h == host) {
+            nodes.push(host.clone());
+        }
+    }
+    if nodes.is_empty() {
+        nodes.extend(DEFAULT_NODES.iter().map(|s| (*s).to_string()));
+    }
+    let mut relays: Vec<String> = Vec::new();
+    for host in ordered_relays {
+        if is_valid_relay_host(host) && !relays.iter().any(|h| h == host) {
+            relays.push(host.clone());
+        }
+    }
+    if relays.is_empty() {
+        relays.extend(DEFAULT_RELAYS.iter().map(|s| (*s).to_string()));
+    }
+    let pinned_host = pinned.filter(|p| is_valid_gateway_host(p));
+    let others: Vec<&str> = nodes
+        .iter()
+        .map(String::as_str)
+        .filter(|h| Some(*h) != pinned_host)
+        .collect();
+    let mut hops = Vec::new();
+    if let Some(p) = pinned_host {
+        if pinned_via_relay && !recheck_direct {
+            for relay in &relays {
+                for port in PORTS {
+                    hops.push(RouteHop::relay_via(relay, p, port));
+                }
+            }
+            for port in PORTS {
+                hops.push(RouteHop::direct(p, port));
+            }
+            for other in &others {
+                for port in PORTS {
+                    hops.push(RouteHop::direct(other, port));
+                }
+            }
+            for relay in &relays {
+                for other in &others {
+                    for port in PORTS {
+                        hops.push(RouteHop::relay_via(relay, other, port));
+                    }
+                }
+            }
+            return hops;
+        }
+        for port in PORTS {
+            hops.push(RouteHop::direct(p, port));
+        }
+    }
+    for other in &others {
+        for port in PORTS {
+            hops.push(RouteHop::direct(other, port));
+        }
+    }
+    for relay in &relays {
+        if let Some(p) = pinned_host {
+            for port in PORTS {
+                hops.push(RouteHop::relay_via(relay, p, port));
+            }
+        }
+        for other in &others {
+            for port in PORTS {
+                hops.push(RouteHop::relay_via(relay, other, port));
+            }
+        }
+    }
+    hops
+}
+
+fn current_route_plan() -> Vec<RouteHop> {
+    let should_refresh = {
+        let Ok(mut state) = route_state().lock() else {
+            return build_route_plan_with_relays(None, false, false, &[], &[]);
+        };
+        let now = Instant::now();
+        let expired = state
+            .cache_expires_at
+            .map_or(true, |deadline| now >= deadline);
+        if expired {
+            // Stamp backoff optimistically so concurrent threads do not stampede RU1.
+            state.cache_expires_at = Some(now + ROUTE_DIR_FAIL_BACKOFF);
+        }
+        expired
+    };
+    if should_refresh && !cfg!(test) {
+        let (tx_relay, rx_relay) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx_relay.send(fetch_relays_from_dns());
+        });
+        let router_res = Arc::new(Mutex::new(None::<(Vec<String>, Vec<String>, Duration)>));
+        let router_slot = Arc::clone(&router_res);
+        let dir = discover_routes(
+            move || {
+                let res = fetch_routes_from_router();
+                let summary = res.as_ref().map(|(nodes, _, ttl)| (nodes.clone(), *ttl));
+                if let Ok(mut guard) = router_slot.lock() {
+                    *guard = res;
+                }
+                summary
+            },
+            fetch_routes_from_dns,
+        );
+        let mut relays = router_res
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|(_, r, _)| r.clone()))
+            .unwrap_or_default();
+        if let Ok(Some(dns_relays)) = rx_relay.try_recv() {
+            for r in dns_relays {
+                if !relays.contains(&r) {
+                    relays.push(r);
+                }
+            }
+        }
+        if let Ok(mut state) = route_state().lock() {
+            if let Some((nodes, ttl)) = dir {
+                state.cached_nodes = with_default_nodes(nodes);
+                state.cache_expires_at = Some(Instant::now() + ttl);
+            }
+            if !relays.is_empty() {
+                state.cached_relays = with_default_relays(relays);
+            }
+        }
+    }
+    let Ok(state) = route_state().lock() else {
+        return build_route_plan_with_relays(None, false, false, &[], &[]);
+    };
+    let now = Instant::now();
+    let recheck_direct = state
+        .direct_recheck_at
+        .map_or(false, |at| now >= at);
+    build_route_plan_with_relays(
+        state.pinned.as_deref(),
+        state.pinned_via_relay,
+        recheck_direct,
+        &state.cached_nodes,
+        &state.cached_relays,
+    )
+}
+
+#[cfg(debug_assertions)]
+pub(crate) fn diagnostic_gateway_hosts(dns_only: bool) -> Option<Vec<String>> {
+    if dns_only {
+        return fetch_routes_from_dns().map(|(hosts, _)| hosts);
+    }
+    Some(
+        current_route_plan()
+            .into_iter()
+            .filter(|hop| !hop.via_relay && hop.port == PORTS[0])
+            .map(|hop| hop.connect_host)
+            .collect(),
+    )
+}
+
+fn record_route_success(hop: &RouteHop) {
+    let persist = {
+        let Ok(mut state) = route_state().lock() else {
+            return;
+        };
+        let changed = state.pinned.as_deref() != Some(hop.tls_sni.as_str());
+        state.pinned = Some(hop.tls_sni.clone());
+        state.pinned_via_relay = hop.via_relay;
+        state.direct_recheck_at = hop
+            .via_relay
+            .then(|| Instant::now() + DIRECT_RECHECK_INTERVAL);
+        changed
+    };
+    if persist && !cfg!(test) {
+        let _ = save_pinned_route_to(&pinned_route_path(), &hop.tls_sni);
+    }
+}
+
+const GATEWAY_502_FAILOVER_BUDGET: Duration = Duration::from_secs(18);
+const MAX_502_FAILOVERS: usize = 2;
+
+#[cfg(test)]
+fn first_reachable_hops(
+    hops: &[RouteHop],
+    mut attempt: impl FnMut(&RouteHop) -> io::Result<u16>,
+) -> Result<u16, String> {
+    execute_gateway_hops(hops, TUNNEL_REPLY_TIMEOUT, |hop, _| attempt(hop), |&val| val)
+        .map(|(_, val)| val)
+}
+
+fn execute_gateway_hops<T>(
+    hops: &[RouteHop],
+    reply_timeout: Duration,
+    mut attempt: impl FnMut(&RouteHop, Duration) -> io::Result<T>,
+    status_of: impl Fn(&T) -> u16,
+) -> Result<(usize, T), String> {
+    let started = Instant::now();
+    let mut errors = Vec::new();
+    let mut last_429: Option<(usize, T)> = None;
+    let mut last_502: Option<(usize, T)> = None;
+    let mut bad_upstream_nodes: Vec<String> = Vec::new();
+    for (idx, hop) in hops.iter().enumerate() {
+        // A 502 came from the exit node dialing upstream; retrying another port or
+        // the relay leg to that exact same exit node hits the same blocked dial path.
+        if bad_upstream_nodes.iter().any(|n| n == &hop.tls_sni) {
+            continue;
+        }
+        if last_502.is_some()
+            && (bad_upstream_nodes.len() > MAX_502_FAILOVERS
+                || started.elapsed() >= GATEWAY_502_FAILOVER_BUDGET)
+        {
+            break;
+        }
+        let per_hop_timeout = if last_502.is_some() {
+            reply_timeout.min(
+                GATEWAY_502_FAILOVER_BUDGET
+                    .saturating_sub(started.elapsed())
+                    .max(CONNECT_TIMEOUT),
+            )
+        } else {
+            reply_timeout
+        };
+        match attempt(hop, per_hop_timeout) {
+            Ok(reply) => match status_of(&reply) {
+                429 => {
+                    last_429 = Some((idx, reply));
+                    errors.push(format!("{} — 429", hop.label()));
+                }
+                502 => {
+                    bad_upstream_nodes.push(hop.tls_sni.clone());
+                    if last_502.is_none() {
+                        last_502 = Some((idx, reply));
+                    }
+                    errors.push(format!("{} — 502", hop.label()));
+                }
+                _ => return Ok((idx, reply)),
+            },
+            Err(error) => errors.push(format!("{} — {error}", hop.label())),
+        }
+    }
+    if let Some(hit) = last_502.or(last_429) {
+        return Ok(hit);
+    }
+    Err(format!("Нет связи с сервером PAID: {}", errors.join(", ")))
+}
+
+fn request_gateway(request: &[u8], reply_timeout: Duration) -> Result<Reply, String> {
+    let plan = current_route_plan();
+    let mut dns_cache: HashMap<String, Vec<IpAddr>> = HashMap::new();
+    let (idx, reply) = execute_gateway_hops(
+        &plan,
+        reply_timeout,
+        |hop, hop_timeout| {
+            let addresses = match dns_cache.get(&hop.connect_host) {
+                Some(addrs) => addrs.clone(),
+                None => {
+                    let resolved =
+                        order_resolved_ips((hop.connect_host.as_str(), hop.port).to_socket_addrs()?);
+                    dns_cache.insert(hop.connect_host.clone(), resolved.clone());
+                    resolved
+                }
+            };
+            let mut last = io::Error::new(io::ErrorKind::AddrNotAvailable, "DNS");
+            let mut last_v4_err: Option<io::Error> = None;
+            for &ip in &addresses {
+                match request_at(
+                    SocketAddr::new(ip, hop.port),
+                    &hop.label(),
+                    &hop.tls_sni,
+                    request,
+                    hop_timeout,
+                ) {
+                    Ok(reply) => return Ok(reply),
+                    Err(error) => {
+                        if ip.is_ipv4() {
+                            last_v4_err = Some(io::Error::new(error.kind(), error.to_string()));
+                        }
+                        last = error;
+                    }
+                }
+            }
+            Err(last_v4_err.unwrap_or(last))
+        },
+        |reply| reply.status,
+    )?;
+    if reply.status == 200 {
+        record_route_success(&plan[idx]);
+    }
+    Ok(reply)
+}
+
+fn request_at(
+    addr: SocketAddr,
+    route_label: &str,
+    tls_sni: &str,
+    request: &[u8],
+    reply_timeout: Duration,
+) -> io::Result<Reply> {
+    #[cfg(windows)]
+    let socket = {
+        let isp = crate::dns_forwarder::isp_interface();
+        if isp == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::AddrNotAvailable,
+                "Нет физического интерфейса для связи со шлюзом PAID",
+            ));
+        }
+        crate::net::connect(addr, CONNECT_TIMEOUT, isp)?
+    };
+    #[cfg(not(windows))]
+    let socket = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)?;
+    request_on_socket(socket, route_label, tls_sni, request, tls_config(), reply_timeout)
+}
+
+#[cfg(test)]
+fn request_with_config(
+    addr: SocketAddr,
+    route_label: &str,
+    request: &[u8],
+    config: Arc<ClientConfig>,
+) -> io::Result<Reply> {
+    let socket = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)?;
+    request_on_socket(
+        socket,
+        route_label,
+        DEFAULT_NODES[0],
+        request,
+        config,
+        TUNNEL_REPLY_TIMEOUT,
+    )
+}
+
+fn request_on_socket(
+    mut socket: TcpStream,
+    route_label: &str,
+    tls_sni: &str,
+    request: &[u8],
+    config: Arc<ClientConfig>,
+    reply_timeout: Duration,
+) -> io::Result<Reply> {
+    socket.set_read_timeout(Some(CONNECT_TIMEOUT))?;
+    socket.set_write_timeout(Some(CONNECT_TIMEOUT))?;
+    let name =
+        rustls::pki_types::ServerName::try_from(tls_sni.to_string()).map_err(io::Error::other)?;
+    let mut tls = ClientConnection::new(config, name).map_err(io::Error::other)?;
+    tls.complete_io(&mut socket)?;
+    socket.set_read_timeout(Some(reply_timeout))?;
+    socket.set_write_timeout(Some(IO_TIMEOUT))?;
+    let mut stream = rustls::Stream::new(&mut tls, &mut socket);
+    stream.write_all(request)?;
+    stream.flush()?;
+    let mut header = Vec::new();
+    let mut byte = [0];
+    while !header.ends_with(b"\r\n\r\n") && header.len() < 8192 {
+        stream.read_exact(&mut byte).map_err(|err| {
+            io::Error::new(err.kind(), format!("Ожидание ответа шлюза PAID: {err}"))
+        })?;
+        header.push(byte[0]);
+    }
+    if !header.ends_with(b"\r\n\r\n") {
+        return Err(io::Error::other("Слишком большой заголовок шлюза"));
+    }
+    socket.set_read_timeout(Some(IO_TIMEOUT))?;
+    let text = std::str::from_utf8(&header).map_err(io::Error::other)?;
+    let mut lines = text.lines();
+    let status = lines
+        .next()
+        .and_then(|line| line.strip_prefix("HTTP/1.1 "))
+        .and_then(|tail| tail.split_whitespace().next()?.parse().ok())
+        .ok_or_else(|| io::Error::other("Некорректный статус шлюза"))?;
+    let mut length = None;
+    let mut conn_id = None;
+    for line in lines {
+        if let Some((name, value)) = line.split_once(':') {
+            if name.eq_ignore_ascii_case("Content-Length") {
+                length = value.trim().parse().ok();
+            } else if name.eq_ignore_ascii_case("X-AIU-Conn-Id") {
+                let v = value.trim();
+                if !v.is_empty() {
+                    conn_id = Some(v.to_string());
+                }
+            }
+        }
+    }
+    Ok(Reply {
+        tls,
+        socket,
+        status,
+        length,
+        conn_id,
+        route: route_label.to_string(),
+    })
+}
+
+fn sanitize_token(raw: &str) -> String {
+    raw.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(48)
+        .collect()
+}
+
+pub(crate) fn classify_gateway_refusal(
+    conn_id: &str,
+    host: &str,
+    port: u16,
+    route: &str,
+    status: u16,
+    body: Option<&serde_json::Value>,
+) -> (String, crate::gate::PaidFailure) {
+    let conn = body
+        .and_then(|v| v["conn_id"].as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(conn_id);
+    let conn = sanitize_token(conn);
+    let stage = body
+        .and_then(|v| v["stage"].as_str())
+        .map(sanitize_token)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "connect".to_string());
+    let reason = body
+        .and_then(|v| v["reason"].as_str())
+        .map(sanitize_token)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| format!("http_{status}"));
+    let summary = if status == 503 || reason.starts_with("store_") {
+        "Сбой проверки лицензии на Витрине (503)".to_string()
+    } else if status == 403 && reason == "destination_forbidden" && is_blocked_telemetry_host(host) {
+        "Телеметрия заблокирована сервером PAID (403)".to_string()
+    } else if status == 403 && matches!(reason.as_str(), "destination_forbidden" | "non_public_destination") {
+        "Хост запрещён политикой сервера PAID (403)".to_string()
+    } else if status == 403 && reason == "device_limit" {
+        LicenseReason::DeviceLimit
+            .user_message()
+            .expect("device_limit message")
+            .to_string()
+    } else if status == 403 && reason == "expired" {
+        LicenseReason::Expired
+            .user_message()
+            .expect("expired message")
+            .to_string()
+    } else if status == 403 {
+        "Лицензия PAID отклонена шлюзом (403)".to_string()
+    } else if status == 502 || reason.starts_with("upstream_") {
+        "Сервер PAID не смог подключиться к целевому серверу (502)".to_string()
+    } else if status == 429 && matches!(reason.as_str(), "max_handlers" | "max_tunnels") {
+        "Сервер PAID перегружен (429)".to_string()
+    } else if status == 429 {
+        "Превышен лимит соединений сервера PAID (429)".to_string()
+    } else {
+        format!("Сервер PAID отклонил соединение ({status})")
+    };
+    let host_port = format!("{host}:{port}");
+    let log_line = format!(
+        "PAID отказ [conn={conn}] host={host_port} via={route} stage={stage} status={status} reason={reason} — {summary}"
+    );
+    let failure = crate::gate::PaidFailure {
+        at: crate::gate::now_unix(),
+        conn_id: conn,
+        host: host_port,
+        stage,
+        status,
+        reason,
+        summary,
+    };
+    (log_line, failure)
+}
+
+fn log_and_record_paid_error(log_line: &str, failure: crate::gate::PaidFailure, is_gate: bool) {
+    crate::dns_forwarder::log_proxy(log_line);
+    if is_gate && !cfg!(test) {
+        crate::gate::record_paid_error(failure);
+    }
+}
+
+pub fn serve(
+    mut client: TcpStream,
+    host: &str,
+    port: u16,
+    http: Option<&[u8]>,
+    _app: Option<PaidApp>,
+) -> Result<(), String> {
+    if is_blocked_telemetry_host(host) {
+        let line = format!("Телеметрия заблокирована: {host}:{port}");
+        crate::dns_forwarder::log_proxy(&line);
+        return Err(line);
+    }
+    let up = crate::upstream::configured()
+        .ok_or_else(|| "Свой прокси не настроен — укажите адрес в настройках".to_string())?;
+    let mut upstream = crate::upstream::open(&up, host, port, crate::upstream::LIVE_OPEN_BUDGET)
+        .map_err(|e| format!("Свой прокси ({host}:{port}): {e}"))?;
+    crate::net::note_reached();
+    match http {
+        Some(req_bytes) => {
+            upstream
+                .write_all(req_bytes)
+                .map_err(|e| format!("Свой прокси ({host}:{port}): {e}"))?;
+        }
+        None => {
+            client
+                .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                .map_err(|e| format!("Свой прокси ({host}:{port}): {e}"))?;
+        }
+    }
+    crate::proxy::splice(client, upstream);
+    Ok(())
+}
+
+fn serve_with_reply(
+    client: TcpStream,
+    host: &str,
+    port: u16,
+    http: Option<&[u8]>,
+    app: Option<PaidApp>,
+    requested_conn_id: &str,
+    reply: Reply,
+) -> Result<(), String> {
+    serve_with_reply_impl(
+        client,
+        host,
+        port,
+        http,
+        app,
+        requested_conn_id,
+        reply,
+        |line| crate::dns_forwarder::log_proxy(line),
+        log_and_record_paid_error,
+    )
+}
+
+/// Telemetry hosts that are never needed for a model answer. PAID refuses them
+/// locally (no gateway round-trip) and the log shows that as a normal event.
+/// `*.gitlab-o11y.com` is GitLab Observability, the OTLP ingest Antigravity
+/// reports to (e.g. `67713089.otel.gitlab-o11y.com:14318`); the numeric prefix
+/// is a per-project id, hence the mask. `play.googleapis.com` (Clearcut) is
+/// deliberately not here: other routes treat it as a support host.
+pub(crate) fn is_blocked_telemetry_host(host: &str) -> bool {
+    let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    const SUFFIXES: &[&str] = &[
+        "gitlab-o11y.com",
+        "sentry.io",
+        "app-measurement.com",
+        "google-analytics.com",
+        "firebaselogging-pa.googleapis.com",
+        "crashlyticsreports-pa.googleapis.com",
+        "applicationinsights.azure.com",
+        "dc.services.visualstudio.com",
+        "events.data.microsoft.com",
+        "datadoghq.com",
+        "segment.io",
+        "posthog.com",
+    ];
+    SUFFIXES
+        .iter()
+        .any(|s| h == *s || (h.len() > s.len() && h.ends_with(s) && h.as_bytes()[h.len() - s.len() - 1] == b'.'))
+        || h.split('.').any(|label| label == "otel" || label == "otlp")
+}
+
+fn is_logged_paid_ai_host(host: &str) -> bool {    let host = host.trim().trim_end_matches('.');
+    [
+        "gemini.google.com",
+        "api.anthropic.com",
+        "claude.ai",
+        "api.openai.com",
+        "chatgpt.com",
+    ]
+    .iter()
+    .any(|h| host.eq_ignore_ascii_case(h))
+}
+
+fn serve_with_reply_impl(
+    mut client: TcpStream,
+    host: &str,
+    port: u16,
+    http: Option<&[u8]>,
+    app: Option<PaidApp>,
+    requested_conn_id: &str,
+    mut reply: Reply,
+    mut on_info: impl FnMut(&str),
+    mut on_error: impl FnMut(&str, crate::gate::PaidFailure, bool),
+) -> Result<(), String> {
+    let is_gate = port == 443 && crate::proxy::is_gate_host(host);
+    if reply.status != 200 {
+        let body = reply.read_error_body();
+        let (log_line, failure) = classify_gateway_refusal(
+            requested_conn_id,
+            host,
+            port,
+            &reply.route,
+            reply.status,
+            body.as_ref(),
+        );
+        on_error(&log_line, failure, is_gate);
+        return Err(log_line);
+    }
+    let conn_id = reply
+        .conn_id
+        .clone()
+        .unwrap_or_else(|| requested_conn_id.to_string());
+    let _paid_gate = is_gate.then(|| {
+        on_info(&format!(
+            "PAID -> {host}:{port} [conn={conn_id}] via={}",
+            reply.route
+        ));
+        crate::routes::begin_paid_gate_connection(host, &conn_id)
+    });
+    if !is_gate && port == 443 && is_logged_paid_ai_host(host) {
+        on_info(&format!(
+            "PAID -> {host}:{port} [conn={conn_id}] via={}",
+            reply.route
+        ));
+    }
+    if let Some(head) = http {
+        let mut stream = reply.stream();
+        stream
+            .write_all(head)
+            .and_then(|()| stream.flush())
+            .map_err(|err| err.to_string())?;
+    } else {
+        client
+            .write_all(crate::proxy::RESP_ESTABLISHED)
+            .map_err(|err| err.to_string())?;
+    }
+    if is_gate {
+        crate::routes::note_paid_used();
+    }
+    reply.socket.set_read_timeout(None).ok();
+    reply.socket.set_write_timeout(None).ok();
+    let mut verify_at = Instant::now();
+    let outcome = crate::group::tls_pump_report(client, reply.tls, reply.socket, Vec::new(), || {
+        let now = Instant::now();
+        if now < verify_at {
+            return true;
+        }
+        verify_at = now + Duration::from_millis(250);
+        if cfg!(test) {
+            true
+        } else {
+            app.map_or_else(enabled, is_app_active)
+        }
+    });
+    let why_code = match outcome.why {
+        crate::group::PumpEnd::Client => "client_eof",
+        crate::group::PumpEnd::Upstream => "upstream_eof",
+        crate::group::PumpEnd::Idle => "idle_timeout",
+        crate::group::PumpEnd::NoAnswer => "no_answer_timeout",
+        crate::group::PumpEnd::Stopped => "paid_disabled",
+    };
+    let dropped_mid_stream = outcome.io_err.is_some()
+        || (is_gate
+            && (outcome.why == crate::group::PumpEnd::NoAnswer
+                || (outcome.to_upstream > 0
+                    && outcome.to_client < 512
+                    && outcome.why != crate::group::PumpEnd::Stopped)));
+    if dropped_mid_stream {
+        let err_suffix = outcome
+            .io_err
+            .as_deref()
+            .map(|e| format!(" err={}", sanitize_token(e)))
+            .unwrap_or_default();
+        let line = format!(
+            "PAID обрыв после CONNECT [conn={conn_id}] host={host}:{port} via={} stage=tunnel reason={why_code}{err_suffix} dur={}ms in={}B out={}B",
+            reply.route,
+            outcome.duration.as_millis(),
+            outcome.to_client,
+            outcome.to_upstream
+        );
+        let failure = crate::gate::PaidFailure {
+            at: crate::gate::now_unix(),
+            conn_id,
+            host: format!("{host}:{port}"),
+            stage: "tunnel".into(),
+            status: 200,
+            reason: why_code.into(),
+            summary: "Соединение через сервер PAID оборвалось после CONNECT".into(),
+        };
+        on_error(&line, failure, is_gate);
+    }
+    Ok(())
+}
+
+pub fn plain_http(head: &str) -> Option<(String, u16, Vec<u8>)> {
+    let (line, headers) = head.split_once("\r\n")?;
+    let mut words = line.split(' ');
+    let method = words.next()?;
+    if method.is_empty() || !method.bytes().all(|byte| byte.is_ascii_uppercase()) {
+        return None;
+    }
+    let absolute = words.next()?.strip_prefix("http://")?;
+    if words.next()? != "HTTP/1.1" || words.next().is_some() {
+        return None;
+    }
+    let split = absolute.find(['/', '?']).unwrap_or(absolute.len());
+    let (authority, tail) = absolute.split_at(split);
+    let (host, port) = authority.rsplit_once(':').unwrap_or((authority, "80"));
+    if host.is_empty()
+        || !host
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b".-".contains(&byte))
+    {
+        return None;
+    }
+    let port = port.parse().ok()?;
+    let path = if tail.starts_with('/') {
+        tail.to_string()
+    } else {
+        format!("/{tail}")
+    };
+    let fields: Vec<_> = headers
+        .split("\r\n")
+        .take_while(|line| !line.is_empty())
+        .map(|line| line.split_once(':'))
+        .collect::<Option<_>>()?;
+    let excluded: Vec<_> = fields
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("Connection"))
+        .flat_map(|(_, value)| value.split(',').map(str::trim))
+        .collect();
+    let mut forwarded =
+        format!("{method} {path} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n");
+    for (name, value) in &fields {
+        if name.trim() != *name || name.is_empty() {
+            return None;
+        }
+        if [
+            "Host",
+            "Connection",
+            "Proxy-Connection",
+            "Proxy-Authorization",
+        ]
+        .iter()
+        .chain(excluded.iter())
+        .any(|ignored| name.eq_ignore_ascii_case(ignored))
+        {
+            continue;
+        }
+        forwarded.push_str(name);
+        forwarded.push(':');
+        forwarded.push_str(value);
+        forwarded.push_str("\r\n");
+    }
+    forwarded.push_str("\r\n");
+    Some((host.to_string(), port, forwarded.into_bytes()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tries_ports_on_primary_before_ports_on_relay() {
+        let plan = build_route_plan(None, false, false, &[]);
+        let mut seen = Vec::new();
+        let found = first_reachable_hops(&plan, |hop| {
+            seen.push((hop.connect_host.clone(), hop.tls_sni.clone(), hop.port, hop.via_relay));
+            if hop.via_relay && hop.tls_sni == *DEFAULT_NODES.last().unwrap() && hop.port == 8443 {
+                Ok(204)
+            } else {
+                Err(io::Error::other("down"))
+            }
+        });
+        assert_eq!(found.unwrap(), 204);
+        let direct = DEFAULT_NODES.len() * PORTS.len();
+        assert_eq!(seen.len(), direct * 2);
+        assert!(seen[..direct].iter().all(|(_, _, _, relay)| !relay));
+        assert!(seen[direct..].iter().all(|(conn, _, _, relay)| *relay && conn == RELAY));
+    }
+
+    #[test]
+    fn an_http_response_stops_failover_even_when_authorization_is_denied() {
+        let plan = build_route_plan(None, false, false, &[]);
+        let mut count = 0;
+        let reply = first_reachable_hops(&plan, |_| {
+            count += 1;
+            Ok(403u16)
+        })
+        .unwrap();
+        assert_eq!((reply, count), (403, 1));
+    }
+
+    #[test]
+    fn gateway_502_fails_over_across_nodes_without_repeating_same_node() {
+        let ordered = vec![
+            "eu2-aiu.nova-app.eu".to_string(),
+            "eu4-aiu.nova-app.eu".to_string(),
+            "eu1-aiu.nova-app.eu".to_string(),
+            "eu3-aiu.nova-app.eu".to_string(),
+        ];
+        let plan = build_route_plan(Some("eu2-aiu.nova-app.eu"), false, false, &ordered);
+        let mut tried = Vec::new();
+        let (idx, status) = execute_gateway_hops(
+            &plan,
+            TUNNEL_REPLY_TIMEOUT,
+            |hop, _| {
+                tried.push((hop.tls_sni.clone(), hop.port, hop.via_relay));
+                Ok(if hop.tls_sni == "eu4-aiu.nova-app.eu" {
+                    200u16
+                } else {
+                    502u16
+                })
+            },
+            |&s| s,
+        )
+        .unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(plan[idx].tls_sni, "eu4-aiu.nova-app.eu");
+        assert_eq!(
+            tried,
+            vec![
+                ("eu2-aiu.nova-app.eu".to_string(), 443, false),
+                ("eu4-aiu.nova-app.eu".to_string(), 443, false),
+            ]
+        );
+
+        let mut capped = Vec::new();
+        let (_, all_bad) = execute_gateway_hops(
+            &plan,
+            TUNNEL_REPLY_TIMEOUT,
+            |hop, _| {
+                capped.push(hop.tls_sni.clone());
+                Ok(502u16)
+            },
+            |&s| s,
+        )
+        .unwrap();
+        assert_eq!(all_bad, 502);
+        assert_eq!(capped.len(), 1 + MAX_502_FAILOVERS);
+    }
+
+    #[test]
+    fn build_route_plan_keeps_pinned_node_sticky_and_puts_relay_last() {
+        let ordered = vec![
+            "eu2-aiu.nova-app.eu".to_string(),
+            "eu3-aiu.nova-app.eu".to_string(),
+            "eu1-aiu.nova-app.eu".to_string(),
+        ];
+
+        // Pinned directly to eu3: stays on eu3 even though eu2 is ranked first by RU1.
+        let plan_direct = build_route_plan(Some("eu3-aiu.nova-app.eu"), false, false, &ordered);
+        assert_eq!(
+            plan_direct[0..2]
+                .iter()
+                .map(|h| (h.connect_host.as_str(), h.tls_sni.as_str(), h.port, h.via_relay))
+                .collect::<Vec<_>>(),
+            vec![
+                ("eu3-aiu.nova-app.eu", "eu3-aiu.nova-app.eu", 443, false),
+                ("eu3-aiu.nova-app.eu", "eu3-aiu.nova-app.eu", 8443, false),
+            ]
+        );
+        // Next tries other direct EU nodes before ever falling back to RU1 relay.
+        assert!(!plan_direct[2].via_relay);
+        assert_eq!(plan_direct[2].connect_host, "eu2-aiu.nova-app.eu");
+        assert!(!plan_direct[5].via_relay);
+        assert!(plan_direct[6].via_relay);
+        assert_eq!(plan_direct[6].connect_host, RELAY);
+        assert_eq!(plan_direct[6].tls_sni, "eu3-aiu.nova-app.eu");
+
+        // Pinned via relay between direct rechecks: tries RU1->eu3 first, then direct EU, then other RU1.
+        let plan_relay = build_route_plan(Some("eu3-aiu.nova-app.eu"), true, false, &ordered);
+        assert!(plan_relay[0].via_relay);
+        assert_eq!(plan_relay[0].connect_host, RELAY);
+        assert_eq!(plan_relay[0].tls_sni, "eu3-aiu.nova-app.eu");
+        assert!(!plan_relay[2].via_relay);
+        assert_eq!(plan_relay[2].connect_host, "eu3-aiu.nova-app.eu");
+
+        // When recheck_direct is due, direct EU nodes go back to the front.
+        let plan_recheck = build_route_plan(Some("eu3-aiu.nova-app.eu"), true, true, &ordered);
+        assert!(!plan_recheck[0].via_relay);
+        assert_eq!(plan_recheck[0].connect_host, "eu3-aiu.nova-app.eu");
+    }
+
+    #[test]
+    fn parse_routes_json_ranks_healthy_filters_invalid_and_completes_defaults() {
+        let raw = serde_json::json!({
+            "ok": true,
+            "ttl_s": 45,
+            "nodes": [
+                {"host": "eu4-aiu.nova-app.eu", "healthy": false},
+                {"host": "evil.example.com", "healthy": true},
+                {"host": "ru1.relay-aiu.nova-app.eu", "healthy": true},
+                {"host": "eu3-aiu.nova-app.eu", "healthy": true},
+                {"host": "eu2-aiu.nova-app.eu", "healthy": true}
+            ]
+        })
+        .to_string();
+        let (nodes, ttl) = parse_routes_json(raw.as_bytes()).expect("parsed");
+        assert_eq!(ttl, Duration::from_secs(45));
+        assert_eq!(
+            nodes,
+            vec![
+                "eu3-aiu.nova-app.eu",
+                "eu2-aiu.nova-app.eu",
+                "eu4-aiu.nova-app.eu",
+                "eu1-aiu.nova-app.eu",
+                "eu5-aiu.nova-app.eu",
+                "eu6-aiu.nova-app.eu",
+                "eu7-aiu.nova-app.eu",
+                "eu8-aiu.nova-app.eu",
+                "eu9-aiu.nova-app.eu",
+                "eu10-aiu.nova-app.eu",
+                "eu12-aiu.nova-app.eu",
+            ]
+        );
+    }
+
+    #[test]
+    fn route_directory_discovers_multiple_relays_from_json_and_dns() {
+        let raw = serde_json::json!({
+            "ok": true,
+            "ttl_s": 60,
+            "relay": {"host": "ru1.relay-aiu.nova-app.eu"},
+            "relays": ["ru2.relay-aiu.nova-app.eu", {"host": "evil.example.com"}],
+            "nodes": [{"host": "eu8-aiu.nova-app.eu", "healthy": true}]
+        })
+        .to_string();
+        let (_, relays, _) = parse_routes_json_with_relays(raw.as_bytes()).expect("parsed");
+        assert_eq!(
+            relays,
+            vec![
+                "ru1.relay-aiu.nova-app.eu",
+                "ru2.relay-aiu.nova-app.eu",
+            ]
+        );
+        let plan = build_route_plan_with_relays(
+            Some("eu8-aiu.nova-app.eu"),
+            false,
+            false,
+            &["eu8-aiu.nova-app.eu".into()],
+            &relays,
+        );
+        assert_eq!(plan.len(), 6);
+        assert_eq!(plan[2].connect_host, "ru1.relay-aiu.nova-app.eu");
+        assert_eq!(plan[4].connect_host, "ru2.relay-aiu.nova-app.eu");
+    }
+
+    #[test]
+    fn a_new_activation_can_discover_a_future_gateway_without_ru1() {
+        let query = crate::dns_client::build_query_for_type(ROUTE_DNS_NAME, 0, 16);
+        let mut reply = query.clone();
+        reply[2..4].copy_from_slice(&[0x81, 0x80]);
+        reply[6..8].copy_from_slice(&3u16.to_be_bytes());
+        let future = "eu103-aiu.nova-app.eu";
+        for host in [future, "store.nova-app.eu", future] {
+            reply.extend_from_slice(&[0xc0, 12, 0, 16, 0, 1, 0, 0, 0, 60, 0]);
+            reply.extend_from_slice(&[(host.len() + 1) as u8, host.len() as u8]);
+            reply.extend_from_slice(host.as_bytes());
+        }
+        let directory = parse_dns_routes(&query, &reply).unwrap();
+        assert_eq!(directory.0, [future]);
+        assert_eq!(directory.1, Duration::from_secs(60));
+        reply[2] |= 0x02;
+        assert!(parse_dns_routes(&query, &reply).is_none());
+        assert!(parse_dns_routes(&query, &query).is_none());
+
+        let (unblock_router, blocked) = mpsc::channel();
+        let (nodes, _) = discover_routes(
+            move || { let _ = blocked.recv(); None },
+            move || Some(directory),
+        ).unwrap();
+        unblock_router.send(()).unwrap();
+        let plan = build_route_plan(None, false, false, &nodes);
+        assert_eq!(plan[0], RouteHop::direct(future, 443));
+    }
+
+    #[test]
+    fn merges_new_dns_nodes_with_ru1_ranking() {
+        let known = "eu7-aiu.nova-app.eu".to_string();
+        let future = "eu103-aiu.nova-app.eu".to_string();
+        let ranked = vec![known.clone()];
+        let fallback = vec![future.clone(), known.clone()];
+        let (nodes, ttl) = discover_routes(
+            move || Some((ranked, Duration::from_secs(60))),
+            move || Some((fallback, Duration::from_secs(30))),
+        ).unwrap();
+        assert_eq!(nodes, [known, future]);
+        assert_eq!(ttl, Duration::from_secs(30));
+    }
+
+    #[test]
+    #[ignore = "uses public DNS and live PAID gateways"]
+    fn live_dns_discovery_reaches_paid_gateways_without_ru1() {
+        let (nodes, _) = discover_routes(|| None, fetch_routes_from_dns).expect("DNS directory");
+        for host in &DEFAULT_NODES[5..] {
+            assert!(nodes.iter().any(|node| node == host));
+            let addr = (*host, 443)
+                .to_socket_addrs()
+                .unwrap()
+                .find(SocketAddr::is_ipv4)
+                .expect("gateway A record");
+            let request = format!("GET /healthz HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+            let reply = request_at(addr, host, host, request.as_bytes(), API_REPLY_TIMEOUT).unwrap();
+            assert_eq!(reply.status, 200);
+        }
+    }
+
+    #[test]
+    fn pinned_route_round_trips_and_validates_host() {
+        let dir = std::env::temp_dir().join(format!(
+            "ag-unlocker-paid-route-{}",
+            std::process::id()
+        ));
+        let path = dir.join("paid-route.json");
+        save_pinned_route_to(&path, "eu3-aiu.nova-app.eu").unwrap();
+        assert_eq!(
+            load_pinned_route_from(&path).as_deref(),
+            Some("eu3-aiu.nova-app.eu")
+        );
+        save_pinned_route_to(&path, "ru1.relay-aiu.nova-app.eu").unwrap();
+        assert!(load_pinned_route_from(&path).is_none());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn paid_http_rewrites_origin_form_and_drops_proxy_headers() {
+        let (host, port, headers) = plain_http(
+            "GET http://example.org/?x=1 HTTP/1.1\r\nHost: wrong.test\r\n\
+             Proxy-Authorization: private\r\nConnection: Foo\r\nFoo: bar\r\n\r\n",
+        )
+        .unwrap();
+        assert_eq!((host.as_str(), port), ("example.org", 80));
+        assert_eq!(
+            headers,
+            b"GET /?x=1 HTTP/1.1\r\nHost: example.org\r\nConnection: close\r\n\r\n"
+        );
+    }
+
+    #[test]
+    fn marker_v2_round_trips_and_parses_legacy_v1() {
+        assert_eq!(parse_marker("ide-bootstrap-v1\n"), vec![PaidApp::AntigravityIde]);
+        let encoded = format_marker(&[
+            PaidApp::AntigravityIde,
+            PaidApp::ClaudeCode,
+            PaidApp::AntigravityIde,
+        ])
+        .unwrap();
+        assert_eq!(
+            parse_marker(&encoded),
+            vec![PaidApp::AntigravityIde, PaidApp::ClaudeCode]
+        );
+        assert!(parse_marker("").is_empty());
+        assert!(parse_marker("not-json").is_empty());
+    }
+
+    #[test]
+    fn paid_app_capabilities_match_free_and_implementation_status() {
+        assert!(PaidApp::AntigravityDesktop.is_antigravity());
+        assert!(PaidApp::AntigravityIde.supports_free());
+        assert!(PaidApp::GeminiDesktop.supports_free());
+        assert!(!PaidApp::ClaudeCode.is_antigravity());
+        assert!(!PaidApp::ClaudeCode.supports_free());
+        assert!(PaidApp::ClaudeCode.paid_implemented());
+        assert!(PaidApp::ClaudeDesktop.paid_implemented());
+        assert_eq!(PaidApp::ChatGptDesktop.label(), "ChatGPT Desktop");
+        assert!(PaidApp::ChatGptDesktop.paid_implemented());
+        assert!(!PaidApp::ChatGptDesktop.supports_free());
+        assert!(PaidApp::CodexCli.paid_implemented());
+    }
+
+    #[test]
+    fn moscow_expiry_formats_day_rollover_and_leap_day() {
+        assert_eq!(format_moscow_expiry(0), "01.01.1970 03:00 МСК");
+        // 2024-02-29 22:15:00 UTC -> 2024-03-01 01:15 МСК
+        assert_eq!(format_moscow_expiry(1_709_244_900), "01.03.2024 01:15 МСК");
+        // 2024-02-29 12:34:00 UTC -> 2024-02-29 15:34 МСК
+        assert_eq!(format_moscow_expiry(1_709_210_040), "29.02.2024 15:34 МСК");
+    }
+
+    #[test]
+    fn device_keeps_existing_identity_when_opened_after_update() {
+        let dir = std::env::temp_dir().join(format!("ag-paid-device-{}", next_conn_id()));
+        let path = dir.join("paid-device.json");
+        fs::create_dir_all(&dir).unwrap();
+        let old = serde_json::json!({"code": "7G9KD3KW3N67", "proof": "1".repeat(64)});
+        let bytes = serde_json::to_vec(&old).unwrap();
+        fs::write(&path, &bytes).unwrap();
+
+        let device = Device::load_or_create_at(&path).unwrap();
+        assert_eq!(serde_json::to_value(device).unwrap(), old);
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn license_cache_round_trips_and_checks_device_code() {
+        let dir = std::env::temp_dir().join(format!(
+            "ag-unlocker-paid-cache-{}",
+            std::process::id()
+        ));
+        let path = dir.join("paid-license-cache.json");
+        let cache = LicenseCache {
+            device_code: "7G9KD3KW3N67".into(),
+            checked_at: 1_795_721_247,
+            eligible: true,
+            started: true,
+            expires_at: Some(1_798_313_247),
+            reason: Some(LicenseReason::DeviceLimit),
+            device_usage: Some(DeviceUsage {
+                active_devices: 2,
+                device_capacity: 4,
+                primary_device: false,
+            }),
+        };
+        save_license_cache_to(&path, &cache).unwrap();
+        assert_eq!(
+            load_license_cache_from(&path, "7G9KD3KW3N67").as_ref(),
+            Some(&cache)
+        );
+        assert_eq!(
+            serde_json::from_str::<LicenseReason>("\"device_limit\"").unwrap(),
+            LicenseReason::DeviceLimit
+        );
+        assert_eq!(
+            serde_json::from_str::<LicenseReason>("\"expired\"").unwrap(),
+            LicenseReason::Expired
+        );
+        assert_eq!(
+            serde_json::from_str::<LicenseReason>("\"other\"").unwrap(),
+            LicenseReason::Unknown
+        );
+        assert!(load_license_cache_from(&path, "OTHER0000000").is_none());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn gateway_refusal_maps_device_limit_and_expired_messages() {
+        let lim = serde_json::json!({"reason": "device_limit", "conn_id": "lim1"});
+        let (line_lim, fail_lim) = classify_gateway_refusal(
+            "cli1",
+            "daily-cloudcode-pa.googleapis.com",
+            443,
+            "eu1-aiu.nova-app.eu:443",
+            403,
+            Some(&lim),
+        );
+        assert!(
+            line_lim.contains("Все слоты лицензии заняты"),
+            "{line_lim}"
+        );
+        assert!(fail_lim.summary.contains("Отключите одно из устройств в Витрине или добавьте слот"));
+
+        let exp = serde_json::json!({"reason": "expired", "conn_id": "exp1"});
+        let (line_exp, fail_exp) = classify_gateway_refusal(
+            "cli2",
+            "daily-cloudcode-pa.googleapis.com",
+            443,
+            "eu1-aiu.nova-app.eu:443",
+            403,
+            Some(&exp),
+        );
+        assert!(line_exp.contains("Срок действия вашей лицензии PAID закончился"), "{line_exp}");
+        assert!(fail_exp.summary.contains("Вы можете продлить её действие на любое число устройств."));
+    }
+
+    #[test]
+    fn gateway_refusal_distinguishes_store_503_license_403_and_dial_502_without_secrets() {
+        let body_503 = serde_json::json!({
+            "error": "Store unavailable",
+            "stage": "pre_connect_status",
+            "reason": "store_timeout",
+            "conn_id": "srv503aa"
+        });
+        let (line_503, fail_503) = classify_gateway_refusal(
+            "cli0001",
+            "daily-cloudcode-pa.googleapis.com",
+            443,
+            "eu1-aiu.nova-app.eu:443",
+            503,
+            Some(&body_503),
+        );
+        assert!(line_503.contains("conn=srv503aa"), "{line_503}");
+        assert!(line_503.contains("reason=store_timeout"), "{line_503}");
+        assert!(line_503.contains("host=daily-cloudcode-pa.googleapis.com:443"), "{line_503}");
+        assert_eq!(fail_503.stage, "pre_connect_status");
+        assert_eq!(fail_503.status, 503);
+        assert_eq!(fail_503.reason, "store_timeout");
+
+        let body_403 = serde_json::json!({
+            "error": "License required",
+            "stage": "pre_connect_status",
+            "reason": "license_denied",
+            "conn_id": "srv403bb"
+        });
+        let (line_403, fail_403) = classify_gateway_refusal(
+            "cli0002",
+            "daily-cloudcode-pa.googleapis.com",
+            443,
+            "eu1-aiu.nova-app.eu:443",
+            403,
+            Some(&body_403),
+        );
+        assert!(line_403.contains("Лицензия PAID отклонена шлюзом (403)"), "{line_403}");
+        assert_eq!(fail_403.reason, "license_denied");
+
+        let body_502 = serde_json::json!({
+            "error": "Destination unavailable",
+            "stage": "dial",
+            "reason": "upstream_dial_timeout",
+            "conn_id": "srv502cc"
+        });
+        let (line_502, fail_502) = classify_gateway_refusal(
+            "cli0003",
+            "cloudcode-pa.googleapis.com",
+            443,
+            "ru1.relay-aiu.nova-app.eu:443",
+            502,
+            Some(&body_502),
+        );
+        assert!(line_502.contains("не смог подключиться"), "{line_502}");
+        assert_eq!(fail_502.stage, "dial");
+        assert_eq!(fail_502.reason, "upstream_dial_timeout");
+
+        for (reason, expected) in [
+            ("max_handlers", "Сервер PAID перегружен (429)"),
+            ("max_tunnels", "Сервер PAID перегружен (429)"),
+            ("per_device_limit", "Превышен лимит соединений сервера PAID (429)"),
+        ] {
+            let body_429 = serde_json::json!({
+                "error": "Gateway busy",
+                "stage": "limit",
+                "reason": reason,
+                "conn_id": "srv429dd"
+            });
+            let (line_429, fail_429) = classify_gateway_refusal(
+                "cli0004",
+                "daily-cloudcode-pa.googleapis.com",
+                443,
+                "eu1-aiu.nova-app.eu:443",
+                429,
+                Some(&body_429),
+            );
+            assert!(line_429.contains(expected), "{line_429}");
+            assert_eq!(fail_429.status, 429);
+            assert_eq!(fail_429.reason, reason);
+        }
+
+        let id1 = next_conn_id();
+        let id2 = next_conn_id();
+        assert_eq!(id1.len(), 12);
+        assert_ne!(id1, id2);
+    }
+
+    fn loopback_tls_configs() -> (Arc<ClientConfig>, Arc<rustls::ServerConfig>) {
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+        use rustls::ServerConfig;
+
+        const TEST_CERT_HEX: &str = "3082014d3081f3a003020102020101300a06082a8648ce3d040302301e311c301a06035504030c136575312d6169752e6e6f76612d6170702e6575301e170d3236313132353232333634315a170d3336313132333232333634315a301e311c301a06035504030c136575312d6169752e6e6f76612d6170702e65753059301306072a8648ce3d020106082a8648ce3d030107034200042d4d6662fc70a94c33c31cd3c200310cb097725761455899ed9d6c35ff28e5296215352b675839855fb792c8bf19689750ea2da2600164c933534483c8f11036a3223020301e0603551d110417301582136575312d6169752e6e6f76612d6170702e6575300a06082a8648ce3d0403020349003046022100c1fe3df96371d1742ff2eb0c96dedd96b4b8cb6bc097b5add55072be77055bc0022100c04b8fbddb0cd5e4429e5aa44f71429f3f2225fbd8060e02c7d3a63ef4c10275";
+        const TEST_KEY_HEX: &str = "308187020100301306072a8648ce3d020106082a8648ce3d030107046d306b02010104207e0bc63c517b27162d1c14a49d35bcb90e113faf43a476fd27decbaaddbb3c34a144034200042d4d6662fc70a94c33c31cd3c200310cb097725761455899ed9d6c35ff28e5296215352b675839855fb792c8bf19689750ea2da2600164c933534483c8f11036";
+
+        let cert_bytes = hex::decode(TEST_CERT_HEX).expect("cert hex");
+        let key_bytes = hex::decode(TEST_KEY_HEX).expect("key hex");
+        let cert = CertificateDer::from(cert_bytes);
+
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert.clone()).expect("add test root");
+        let client_cfg = Arc::new(
+            ClientConfig::builder()
+                .with_root_certificates(roots)
+                .with_no_client_auth(),
+        );
+        let server_cfg = Arc::new(
+            ServerConfig::builder()
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![cert],
+                    PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_bytes)),
+                )
+                .expect("server tls cfg"),
+        );
+        (client_cfg, server_cfg)
+    }
+
+    #[test]
+    fn tls_socket_reproduces_pre_connect_503_and_post_connect_drop() {
+        use rustls::ServerConnection;
+        use std::net::TcpListener;
+
+        let (client_cfg, server_cfg) = loopback_tls_configs();
+
+        let fake_code = "DEVSECRET999";
+        let fake_proof = "PROOFSECRET999";
+
+        // 1. A Store retry can return a structured 503 after the usual I/O timeout.
+        let gw = TcpListener::bind(("127.0.0.1", 0)).expect("bind gw1");
+        let gw_addr = gw.local_addr().expect("gw1 addr");
+        let srv_cfg = server_cfg.clone();
+        let gw1_thread = std::thread::spawn(move || {
+            let (mut sock, _) = gw.accept().expect("accept gw1");
+            let mut tls = ServerConnection::new(srv_cfg).expect("srv conn 1");
+            let mut req_buf = Vec::new();
+            let mut tmp = [0u8; 256];
+            {
+                let mut stream = rustls::Stream::new(&mut tls, &mut sock);
+                while !req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = stream.read(&mut tmp).expect("read connect req");
+                    if n == 0 {
+                        break;
+                    }
+                    req_buf.extend_from_slice(&tmp[..n]);
+                }
+                std::thread::sleep(IO_TIMEOUT + Duration::from_millis(250));
+                let body = r#"{"error":"Store unavailable","stage":"pre_connect_status","reason":"store_timeout","conn_id":"gwref503"}"#;
+                let resp = format!(
+                    "HTTP/1.1 503 Service Unavailable\r\nX-AIU-Conn-Id: gwref503\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(resp.as_bytes()).expect("write 503");
+                stream.flush().expect("flush 503");
+            }
+            tls.send_close_notify();
+            tls.write_tls(&mut sock).ok();
+        });
+
+        let client_listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind cli1");
+        let _cli1 = TcpStream::connect(client_listener.local_addr().unwrap()).unwrap();
+        let (cli1_srv, _) = client_listener.accept().unwrap();
+
+        let connect_req_503 = format!(
+            "CONNECT daily-cloudcode-pa.googleapis.com:443 HTTP/1.1\r\nHost: daily-cloudcode-pa.googleapis.com:443\r\nX-AIU-Conn-Id: clireq01\r\nProxy-Authorization: Device {fake_code}.{fake_proof}\r\n\r\n"
+        );
+        let reply_503 = request_with_config(
+            gw_addr,
+            "eu1-aiu.nova-app.eu:443",
+            connect_req_503.as_bytes(),
+            client_cfg.clone(),
+        )
+        .expect("reply 503");
+        let mut errors1 = Vec::new();
+        let err = serve_with_reply_impl(
+            cli1_srv,
+            "daily-cloudcode-pa.googleapis.com",
+            443,
+            None,
+            Some(PaidApp::AntigravityDesktop),
+            "clireq01",
+            reply_503,
+            |_| {},
+            |line, failure, is_gate| errors1.push((line.to_string(), failure, is_gate)),
+        )
+        .expect_err("503 should fail");
+        gw1_thread.join().expect("gw1 join");
+        assert!(err.contains("conn=gwref503"), "{err}");
+        assert!(err.contains("stage=pre_connect_status"), "{err}");
+        assert!(err.contains("reason=store_timeout"), "{err}");
+        assert!(!err.contains(fake_code) && !err.contains(fake_proof), "{err}");
+        let (line1, snap1, is_gate1) = errors1.pop().expect("paid error 1");
+        assert!(is_gate1);
+        assert!(line1.contains("conn=gwref503"), "{line1}");
+        assert_eq!(snap1.conn_id, "gwref503");
+        assert_eq!(snap1.status, 503);
+        assert_eq!(snap1.reason, "store_timeout");
+
+        // 2. Post-CONNECT 200 followed by abrupt upstream TCP drop (no close_notify)
+        let gw2 = TcpListener::bind(("127.0.0.1", 0)).expect("bind gw2");
+        let gw2_addr = gw2.local_addr().expect("gw2 addr");
+        let srv_cfg2 = server_cfg.clone();
+        let gw2_thread = std::thread::spawn(move || {
+            let (mut sock, _) = gw2.accept().expect("accept gw2");
+            let mut tls = ServerConnection::new(srv_cfg2).expect("srv conn 2");
+            let mut req_buf = Vec::new();
+            let mut tmp = [0u8; 256];
+            {
+                let mut stream = rustls::Stream::new(&mut tls, &mut sock);
+                while !req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = stream.read(&mut tmp).expect("read connect 2");
+                    if n == 0 {
+                        break;
+                    }
+                    req_buf.extend_from_slice(&tmp[..n]);
+                }
+                stream
+                    .write_all(
+                        b"HTTP/1.1 200 Connection Established\r\nX-AIU-Conn-Id: gwdrop01\r\n\r\n",
+                    )
+                    .expect("write 200");
+                stream.flush().expect("flush 200");
+                let _ = stream.read(&mut tmp);
+                stream.write_all(b"partial").expect("write partial");
+                stream.flush().expect("flush partial");
+            }
+            // Drop socket abruptly without TLS close_notify.
+            drop(sock);
+        });
+
+        let client2_listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind cli2");
+        let mut cli2_far = TcpStream::connect(client2_listener.local_addr().unwrap()).unwrap();
+        cli2_far.set_read_timeout(Some(Duration::from_secs(3))).ok();
+        let (cli2_srv, _) = client2_listener.accept().unwrap();
+
+        let connect_req_200 = format!(
+            "CONNECT daily-cloudcode-pa.googleapis.com:443 HTTP/1.1\r\nHost: daily-cloudcode-pa.googleapis.com:443\r\nX-AIU-Conn-Id: clireq02\r\nProxy-Authorization: Device {fake_code}.{fake_proof}\r\n\r\n"
+        );
+        let reply_200 = request_with_config(
+            gw2_addr,
+            "eu1-aiu.nova-app.eu:443",
+            connect_req_200.as_bytes(),
+            client_cfg.clone(),
+        )
+        .expect("reply 200");
+
+        let cli2_driver = std::thread::spawn(move || {
+            let mut head = vec![0u8; crate::proxy::RESP_ESTABLISHED.len()];
+            cli2_far.read_exact(&mut head).expect("read 200");
+            cli2_far.write_all(b"POST /stream").expect("write req");
+            cli2_far.flush().ok();
+            let mut body = [0u8; 32];
+            let _ = cli2_far.read(&mut body);
+            std::thread::sleep(Duration::from_millis(50));
+        });
+
+        let mut infos2 = Vec::new();
+        let mut errors2 = Vec::new();
+        serve_with_reply_impl(
+            cli2_srv,
+            "daily-cloudcode-pa.googleapis.com",
+            443,
+            None,
+            Some(PaidApp::AntigravityDesktop),
+            "clireq02",
+            reply_200,
+            |info| infos2.push(info.to_string()),
+            |line, failure, is_gate| errors2.push((line.to_string(), failure, is_gate)),
+        )
+        .expect("tunnel pump completes");
+        gw2_thread.join().expect("gw2 join");
+        cli2_driver.join().expect("cli2 join");
+
+        assert!(
+            infos2.iter().any(|s| s.contains("PAID -> daily-cloudcode-pa.googleapis.com:443 [conn=gwdrop01]")),
+            "{infos2:?}"
+        );
+        let (line2, snap2, is_gate2) = errors2.pop().expect("paid error 2");
+        assert!(is_gate2);
+        assert!(line2.contains("PAID обрыв после CONNECT [conn=gwdrop01]"), "{line2}");
+        assert_eq!(snap2.conn_id, "gwdrop01");
+        assert_eq!(snap2.host, "daily-cloudcode-pa.googleapis.com:443");
+        assert_eq!(snap2.stage, "tunnel");
+        assert_eq!(snap2.status, 200);
+        assert_eq!(snap2.reason, "upstream_eof");
+        assert!(!snap2.summary.contains(fake_code) && !snap2.summary.contains(fake_proof));
+
+        // 3. Post-CONNECT 200 with full >=512B response + clean TLS close_notify must NOT be flagged as error
+        let gw3 = TcpListener::bind(("127.0.0.1", 0)).expect("bind gw3");
+        let gw3_addr = gw3.local_addr().expect("gw3 addr");
+        let gw3_thread = std::thread::spawn(move || {
+            let (mut sock, _) = gw3.accept().expect("accept gw3");
+            let mut tls = ServerConnection::new(server_cfg).expect("srv conn 3");
+            let mut req_buf = Vec::new();
+            let mut tmp = [0u8; 256];
+            {
+                let mut stream = rustls::Stream::new(&mut tls, &mut sock);
+                while !req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = stream.read(&mut tmp).expect("read connect 3");
+                    if n == 0 {
+                        break;
+                    }
+                    req_buf.extend_from_slice(&tmp[..n]);
+                }
+                stream
+                    .write_all(
+                        b"HTTP/1.1 200 Connection Established\r\nX-AIU-Conn-Id: gwok0001\r\n\r\n",
+                    )
+                    .expect("write 200 ok");
+                stream.flush().expect("flush 200 ok");
+                let _ = stream.read(&mut tmp);
+                stream.write_all(&vec![b'X'; 1024]).expect("write 1KB");
+                stream.flush().expect("flush 1KB");
+            }
+            tls.send_close_notify();
+            tls.write_tls(&mut sock).ok();
+        });
+
+        let client3_listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind cli3");
+        let mut cli3_far = TcpStream::connect(client3_listener.local_addr().unwrap()).unwrap();
+        cli3_far.set_read_timeout(Some(Duration::from_secs(3))).ok();
+        let (cli3_srv, _) = client3_listener.accept().unwrap();
+
+        let connect_req_ok = format!(
+            "CONNECT daily-cloudcode-pa.googleapis.com:443 HTTP/1.1\r\nHost: daily-cloudcode-pa.googleapis.com:443\r\nX-AIU-Conn-Id: clireq03\r\nProxy-Authorization: Device {fake_code}.{fake_proof}\r\n\r\n"
+        );
+        let reply_ok = request_with_config(
+            gw3_addr,
+            "eu1-aiu.nova-app.eu:443",
+            connect_req_ok.as_bytes(),
+            client_cfg,
+        )
+        .expect("reply ok");
+
+        let cli3_driver = std::thread::spawn(move || {
+            let mut head = vec![0u8; crate::proxy::RESP_ESTABLISHED.len()];
+            cli3_far.read_exact(&mut head).expect("read 200 ok");
+            cli3_far.write_all(b"POST /generate").expect("write req ok");
+            cli3_far.flush().ok();
+            let mut body = vec![0u8; 1024];
+            let _ = cli3_far.read_exact(&mut body);
+        });
+
+        let mut errors3 = Vec::new();
+        serve_with_reply_impl(
+            cli3_srv,
+            "daily-cloudcode-pa.googleapis.com",
+            443,
+            None,
+            Some(PaidApp::AntigravityDesktop),
+            "clireq03",
+            reply_ok,
+            |_| {},
+            |line, failure, is_gate| errors3.push((line.to_string(), failure, is_gate)),
+        )
+        .expect("clean tunnel completes");
+        gw3_thread.join().expect("gw3 join");
+        cli3_driver.join().expect("cli3 join");
+        assert!(errors3.is_empty(), "clean >=512B close must not emit error: {errors3:?}");
+    }
+
+    #[test]
+    fn serve_with_reply_ignores_client_reset_after_data() {
+        use rustls::ServerConnection;
+        use std::net::{Shutdown, TcpListener};
+
+        let (client_cfg, server_cfg) = loopback_tls_configs();
+        let gw = TcpListener::bind(("127.0.0.1", 0)).expect("bind gw");
+        let gw_addr = gw.local_addr().expect("gw addr");
+        let gw_thread = std::thread::spawn(move || {
+            let (mut sock, _) = gw.accept().expect("accept gw");
+            let mut tls = ServerConnection::new(server_cfg).expect("srv conn");
+            let mut req_buf = Vec::new();
+            let mut tmp = [0u8; 256];
+            let mut stream = rustls::Stream::new(&mut tls, &mut sock);
+            while !req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = stream.read(&mut tmp).expect("read connect");
+                if n == 0 {
+                    break;
+                }
+                req_buf.extend_from_slice(&tmp[..n]);
+            }
+            stream
+                .write_all(b"HTTP/1.1 200 Connection Established\r\nX-AIU-Conn-Id: clirst01\r\n\r\n")
+                .expect("write 200");
+            stream.flush().expect("flush 200");
+            let _ = stream.read(&mut tmp);
+            stream.write_all(&vec![b'Y'; 1024]).expect("write 1KB");
+            stream.flush().expect("flush 1KB");
+            // Wait until client closes/resets, then close TLS.
+            let _ = stream.read(&mut tmp);
+        });
+
+        let client_listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind cli");
+        let mut cli_far = TcpStream::connect(client_listener.local_addr().unwrap()).unwrap();
+        cli_far.set_read_timeout(Some(Duration::from_secs(3))).ok();
+        let (cli_srv, _) = client_listener.accept().unwrap();
+
+        let connect_req = "CONNECT aicode.googleapis.com:443 HTTP/1.1\r\nHost: aicode.googleapis.com:443\r\nX-AIU-Conn-Id: clireq04\r\nProxy-Authorization: Device ABCD1234EFGH.0000000000000000000000000000000000000000000000000000000000000000\r\n\r\n";
+        let reply = request_with_config(
+            gw_addr,
+            "eu1-aiu.nova-app.eu:443",
+            connect_req.as_bytes(),
+            client_cfg,
+        )
+        .expect("reply ok");
+
+        let cli_driver = std::thread::spawn(move || {
+            let mut head = vec![0u8; crate::proxy::RESP_ESTABLISHED.len()];
+            cli_far.read_exact(&mut head).expect("read 200");
+            cli_far.write_all(b"POST /voice").expect("write req");
+            cli_far.flush().ok();
+            let mut body = vec![0u8; 1024];
+            let _ = cli_far.read_exact(&mut body);
+            // Simulate client-side abrupt close/reset (SO_LINGER=0 or shutdown+drop).
+            let _ = cli_far.shutdown(Shutdown::Both);
+            drop(cli_far);
+        });
+
+        let mut errors = Vec::new();
+        serve_with_reply_impl(
+            cli_srv,
+            "aicode.googleapis.com",
+            443,
+            None,
+            Some(PaidApp::AntigravityDesktop),
+            "clireq04",
+            reply,
+            |_| {},
+            |line, failure, is_gate| errors.push((line.to_string(), failure, is_gate)),
+        )
+        .expect("client close completes cleanly");
+        gw_thread.join().expect("gw join");
+        cli_driver.join().expect("cli join");
+        assert!(errors.is_empty(), "client reset after data must not emit error: {errors:?}");
+    }
+
+    #[test]
+    fn tls_pump_handles_256kb_upload_under_backpressure() {
+        use rustls::ServerConnection;
+        use std::net::TcpListener;
+
+        const UPLOAD_BYTES: usize = 262_144;
+        let (client_cfg, server_cfg) = loopback_tls_configs();
+        let gw = TcpListener::bind(("127.0.0.1", 0)).expect("bind gw");
+        let gw_addr = gw.local_addr().expect("gw addr");
+        let gw_thread = std::thread::spawn(move || {
+            let (mut sock, _) = gw.accept().expect("accept gw");
+            let mut tls = ServerConnection::new(server_cfg).expect("srv conn");
+            let mut req_buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            {
+                let mut stream = rustls::Stream::new(&mut tls, &mut sock);
+                while !req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = stream.read(&mut tmp).expect("read connect");
+                    if n == 0 {
+                        break;
+                    }
+                    req_buf.extend_from_slice(&tmp[..n]);
+                }
+                stream
+                    .write_all(
+                        b"HTTP/1.1 200 Connection Established\r\nX-AIU-Conn-Id: gw256kb1\r\n\r\n",
+                    )
+                    .expect("write 200");
+                stream.flush().expect("flush 200");
+                let mut uploaded = 0usize;
+                while uploaded < UPLOAD_BYTES {
+                    let n = stream.read(&mut tmp).expect("read upload chunk");
+                    if n == 0 {
+                        break;
+                    }
+                    uploaded += n;
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                assert_eq!(uploaded, UPLOAD_BYTES, "server must receive full 256 KiB upload");
+                stream.write_all(&vec![b'Z'; 1024]).expect("write reply");
+                stream.flush().expect("flush reply");
+            }
+            tls.send_close_notify();
+            tls.write_tls(&mut sock).ok();
+        });
+
+        let cli_listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind cli");
+        let mut cli_far = TcpStream::connect(cli_listener.local_addr().unwrap()).unwrap();
+        cli_far.set_read_timeout(Some(Duration::from_secs(10))).ok();
+        let (cli_srv, _) = cli_listener.accept().unwrap();
+
+        let connect_req = "CONNECT play.googleapis.com:443 HTTP/1.1\r\nHost: play.googleapis.com:443\r\nX-AIU-Conn-Id: cli256k1\r\nProxy-Authorization: Device DEV000000001.0000\r\n\r\n";
+        let reply = request_with_config(
+            gw_addr,
+            "eu1-aiu.nova-app.eu:443",
+            connect_req.as_bytes(),
+            client_cfg,
+        )
+        .expect("reply 200");
+
+        let cli_driver = std::thread::spawn(move || {
+            let mut head = vec![0u8; crate::proxy::RESP_ESTABLISHED.len()];
+            cli_far.read_exact(&mut head).expect("read 200");
+            cli_far.write_all(&vec![b'A'; UPLOAD_BYTES]).expect("write 256 KiB");
+            cli_far.flush().ok();
+            cli_far.shutdown(std::net::Shutdown::Write).ok();
+            let mut body = vec![0u8; 1024];
+            cli_far.read_exact(&mut body).expect("read 1KB reply");
+            assert!(body.iter().all(|&b| b == b'Z'));
+        });
+
+        let mut errors = Vec::new();
+        serve_with_reply_impl(
+            cli_srv,
+            "play.googleapis.com",
+            443,
+            None,
+            Some(PaidApp::AntigravityDesktop),
+            "cli256k1",
+            reply,
+            |_| {},
+            |line, failure, is_gate| errors.push((line.to_string(), failure, is_gate)),
+        )
+        .expect("256 KiB upload completes");
+        gw_thread.join().expect("gw join");
+        cli_driver.join().expect("cli join");
+        assert!(errors.is_empty(), "256 KiB upload must not error: {errors:?}");
+    }
+
+    #[test]
+    fn telemetry_mask_matches_o11y_and_otel_only() {
+        assert!(is_blocked_telemetry_host("67713089.otel.gitlab-o11y.com"));
+        assert!(is_blocked_telemetry_host("GITLAB-O11Y.com."));
+        assert!(is_blocked_telemetry_host("o1.ingest.sentry.io"));
+        assert!(is_blocked_telemetry_host("otel.example.org"));
+        assert!(!is_blocked_telemetry_host("evilsentry.io"));
+        assert!(!is_blocked_telemetry_host("daily-cloudcode-pa.googleapis.com"));
+        assert!(!is_blocked_telemetry_host("oauth2.googleapis.com"));
+        assert!(!is_blocked_telemetry_host("play.googleapis.com"));
+        let (line, _) = classify_gateway_refusal(
+            "c1", "67713089.otel.gitlab-o11y.com", 14318, "r", 403,
+            Some(&serde_json::json!({"reason": "destination_forbidden"})),
+        );
+        assert!(line.contains("Телеметрия заблокирована"));
+        assert_eq!(
+            crate::gate::classify_forwarder_line(&line).map(|(l, _)| l),
+            Some(crate::ops::Level::Ok)
+        );
+    }
+    #[test]
+    fn is_logged_paid_ai_host_matches_gemini_claude_openai() {
+        assert!(is_logged_paid_ai_host("gemini.google.com"));
+        assert!(is_logged_paid_ai_host("GEMINI.GOOGLE.COM."));
+        assert!(is_logged_paid_ai_host("claude.ai"));
+        assert!(is_logged_paid_ai_host("api.anthropic.com"));
+        assert!(is_logged_paid_ai_host("api.openai.com"));
+        assert!(is_logged_paid_ai_host("chatgpt.com"));
+        assert!(!is_logged_paid_ai_host("play.googleapis.com"));
+        assert!(!is_logged_paid_ai_host("evil-gemini.google.com"));
+    }
+
+    #[test]
+    fn normalize_connect_pin_accepts_digits_with_spaces_or_dashes() {
+        assert_eq!(normalize_connect_pin("1234-5678").unwrap(), "12345678");
+        assert_eq!(normalize_connect_pin(" 1234 5678 ").unwrap(), "12345678");
+        assert_eq!(
+            normalize_connect_pin("1234567").unwrap_err(),
+            "Код не найден, проверьте корректность (8 цифр)"
+        );
+        assert_eq!(
+            normalize_connect_pin("1234abcd").unwrap_err(),
+            "Код не найден, проверьте корректность (8 цифр)"
+        );
+    }
+
+    #[test]
+    fn parse_connect_http_response_handles_plain_chunked_and_error() {
+        let plain = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"eligible\":true,\"started\":false,\"expires_at\":1770000000}";
+        let lic = parse_connect_http_response(plain).expect("plain 200");
+        assert!(lic.eligible);
+        assert!(!lic.started);
+        assert_eq!(lic.expires_at, Some(1770000000));
+
+        let body = b"{\"eligible\":true,\"started\":true,\"expires_at\":1770000123}";
+        let chunked = format!(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+            body.len(),
+            std::str::from_utf8(body).unwrap()
+        );
+        let lic2 = parse_connect_http_response(chunked.as_bytes()).expect("chunked 200");
+        assert!(lic2.eligible);
+        assert!(lic2.started);
+        assert_eq!(lic2.expires_at, Some(1770000123));
+
+        for not_found in [
+            b"HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\n\r\n{\"error\":\"invalid pin\"}" as &[u8],
+            b"HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\n\r\n{\"error\":\"not found\"}" as &[u8],
+        ] {
+            assert_eq!(
+                parse_connect_http_response(not_found).unwrap_err(),
+                "Код не найден, проверьте корректность (8 цифр)"
+            );
+        }
+
+        let err_resp = b"HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\n\r\n{\"error\":\"Too fast\"}";
+        assert_eq!(
+            parse_connect_http_response(err_resp).unwrap_err(),
+            "Too fast"
+        );
+    }
+
+    #[test]
+    fn order_resolved_ips_prefers_ipv4_and_filters_unspecified() {
+        let addrs: Vec<SocketAddr> = vec![
+            "[::]:443".parse().unwrap(),
+            "[2a0a:2b41:5:e436::]:443".parse().unwrap(),
+            "0.0.0.0:443".parse().unwrap(),
+            "185.218.0.129:443".parse().unwrap(),
+            "185.218.0.129:443".parse().unwrap(),
+            "2.26.99.131:443".parse().unwrap(),
+            "[2001:db8::1]:443".parse().unwrap(),
+            "[2001:db8::2]:443".parse().unwrap(),
+        ];
+        let ordered = order_resolved_ips(addrs);
+        assert_eq!(
+            ordered,
+            vec![
+                "185.218.0.129".parse::<IpAddr>().unwrap(),
+                "2.26.99.131".parse::<IpAddr>().unwrap(),
+                "2a0a:2b41:5:e436::".parse::<IpAddr>().unwrap(),
+                "2001:db8::1".parse::<IpAddr>().unwrap(),
+            ]
+        );
+    }
+}
