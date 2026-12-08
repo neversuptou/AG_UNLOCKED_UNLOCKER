@@ -448,7 +448,7 @@ mod windows_impl {
              $s=New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries \
                   -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew \
                   -ExecutionTimeLimit ([TimeSpan]::Zero) \
-                  -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1); \
+                  -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1); \
              $d='AI Unlocker: локальный DNS-релей'; \
              {principal} \
              Register-ScheduledTask -TaskName '{task}' -Action $a -Trigger $t -Settings $s \
@@ -783,21 +783,16 @@ mod windows_impl {
             copy_over(&src, &dst)?;
         }
 
-        // S4U keeps logon silent, but some Windows editions/accounts reject S4U
-        // with codes other than 0x41303 or retain stale LastTaskResult unless
-        // unregistered first; fall back to explicit Interactive via PS, then
-        // `schtasks /Create /XML`, `schtasks /Create /SC ONLOGON`, and finally
-        // `HKCU\...\Run` + direct detached launch when Task Scheduler itself rejects
-        // task registration (e.g. 0x80070057).
-        let s4u_reg = if is_domain_user() {
-            Err("пропущено для доменной учётной записи (S4U не работает офлайн)".to_string())
-        } else {
-            register_task_ps(&dst, false)
-        };
-        if s4u_reg.is_ok() {
+        // Prefer Interactive logon first: S4U frequently fails after reboot on
+        // Windows 10/11 with PIN / Microsoft Account (0x800710E0). Also keep an
+        // HKCU\...\Run backup alongside the scheduled task (deduplicated by the
+        // single-instance mutex in dns_forwarder::run) so autostart survives
+        // reboots even if Task Scheduler delays or refuses the trigger.
+        let interactive_reg = register_task_ps(&dst, true);
+        if interactive_reg.is_ok() {
             dns_forwarder::record_version();
-            if wait_for_relay(6, true) {
-                let _ = remove_run_key(TASK_NAME);
+            if wait_for_relay(8, true) {
+                let _ = set_run_key(TASK_NAME, &dst, FORWARDER_FLAG);
                 on_relay_started();
                 return Ok(());
             }
@@ -810,11 +805,15 @@ mod windows_impl {
             ));
         }
 
-        let interactive_reg = register_task_ps(&dst, true);
-        if interactive_reg.is_ok() {
+        let s4u_reg = if is_domain_user() {
+            Err("пропущено для доменной учётной записи (S4U не работает офлайн)".to_string())
+        } else {
+            register_task_ps(&dst, false)
+        };
+        if s4u_reg.is_ok() {
             dns_forwarder::record_version();
-            if wait_for_relay(8, true) {
-                let _ = remove_run_key(TASK_NAME);
+            if wait_for_relay(6, true) {
+                let _ = set_run_key(TASK_NAME, &dst, FORWARDER_FLAG);
                 on_relay_started();
                 return Ok(());
             }
@@ -840,7 +839,7 @@ mod windows_impl {
         if xml_res.is_ok() {
             dns_forwarder::record_version();
             if wait_for_relay(6, true) {
-                let _ = remove_run_key(TASK_NAME);
+                let _ = set_run_key(TASK_NAME, &dst, FORWARDER_FLAG);
                 on_relay_started();
                 return Ok(());
             }
@@ -857,7 +856,7 @@ mod windows_impl {
         if cli_res.is_ok() {
             dns_forwarder::record_version();
             if wait_for_relay(6, true) {
-                let _ = remove_run_key(TASK_NAME);
+                let _ = set_run_key(TASK_NAME, &dst, FORWARDER_FLAG);
                 on_relay_started();
                 return Ok(());
             }
@@ -1070,7 +1069,7 @@ mod windows_impl {
              $s=New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries \
                   -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew \
                   -ExecutionTimeLimit ([TimeSpan]::Zero) \
-                  -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1); \
+                  -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1); \
              $d='AI Unlocker: сторож патча'; \
              try {{ \
                $p=New-ScheduledTaskPrincipal -UserId ([Security.Principal.WindowsIdentity]::GetCurrent().User.Value) \

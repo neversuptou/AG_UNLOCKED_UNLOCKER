@@ -1337,7 +1337,55 @@ const PROXY_START_BUDGET: Duration = Duration::from_secs(30);
 /// the built-in exits, the route table, the region-400 watch and the auto-patch
 /// watchdog. Not one of those needs port 53. That user had a working bypass
 /// available the whole time and got nothing.
+#[cfg(target_os = "windows")]
+struct ForwarderMutex(isize);
+
+#[cfg(target_os = "windows")]
+impl Drop for ForwarderMutex {
+    fn drop(&mut self) {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn CloseHandle(handle: isize) -> i32;
+        }
+        if self.0 != 0 {
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+/// Ensures only one `--dns-forwarder` runs per user session, so having both a
+/// Task Scheduler entry and an `HKCU\...\Run` backup never causes port clashes.
+#[cfg(target_os = "windows")]
+fn acquire_single_instance() -> Option<ForwarderMutex> {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateMutexW(attrs: *const std::ffi::c_void, initial_owner: i32, name: *const u16) -> isize;
+        fn GetLastError() -> u32;
+        fn CloseHandle(handle: isize) -> i32;
+    }
+    const ERROR_ALREADY_EXISTS: u32 = 183;
+    let name: Vec<u16> = "Local\\AGUnlockerDnsForwarder\0".encode_utf16().collect();
+    let handle = unsafe { CreateMutexW(std::ptr::null(), 1, name.as_ptr()) };
+    if handle == 0 {
+        return None;
+    }
+    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        unsafe {
+            CloseHandle(handle);
+        }
+        return None;
+    }
+    Some(ForwarderMutex(handle))
+}
+
 pub fn run() -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    let _single_instance = match acquire_single_instance() {
+        Some(guard) => guard,
+        None => return Ok(()),
+    };
     record_version();
     // Before any listener or WMI egress check: from here on the window can tell
     // this process from its own watchdog by the age of what it writes (P54).
