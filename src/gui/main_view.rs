@@ -1290,7 +1290,8 @@ fn overview_integrations(app: &mut App, ui: &mut egui::Ui) {
                     let mut on = item.active;
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
-                        ui.label(item.app.label());
+                        let name_color = if item.active { colors.ok } else { colors.text };
+                        ui.label(egui::RichText::new(item.app.label()).color(name_color));
                         let label = format!("Прокси для {}", item.app.label());
                         if widgets::switch(ui, &mut on, cfg!(windows) && !busy, &label).changed() {
                             toggle_app = Some((item.app, on));
@@ -1298,6 +1299,22 @@ fn overview_integrations(app: &mut App, ui: &mut egui::Ui) {
                     });
                 }
             });
+            #[cfg(windows)]
+            {
+                if let Some(progress) = app.paid_activation.progress_message() {
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.add(egui::Spinner::new().size(13.0));
+                        ui.label(egui::RichText::new(progress).size(12.0).color(colors.muted));
+                    });
+                } else if let Some(msg) = app.paid_activation.status_message() {
+                    ui.add_space(4.0);
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(msg).size(12.0).color(colors.bad))
+                            .wrap(),
+                    );
+                }
+            }
             #[cfg(windows)]
             if let Some((toggled, turn_on)) = toggle_app {
                 let mut next = crate::paid::active_apps();

@@ -2327,8 +2327,7 @@ pub fn apply_apps(desired: &[PaidApp]) -> Result<(), String> {
     if !desired.is_empty()
         && (crate::background::relay_is_outdated()
             || (!was_ag && want_ag)
-            || verify_paid_listener(crate::proxy::paid_port()).is_err()
-                && !crate::background::is_running())
+            || verify_paid_listener(crate::proxy::paid_port()).is_err())
     {
         crate::background::enable()?;
     }
